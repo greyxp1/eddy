@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="theme-color" content="#030303">
+    <meta name="referrer" content="no-referrer">
     <title>Jukebox</title>
     <link rel="icon" href="icon.svg">
     <link rel="manifest" href="manifest.json">
@@ -12,6 +13,7 @@
   </head>
   <body>
     <header>
+      <button id="home" aria-label="Home"><img src="icon.svg" alt=""></button>
       <form id="search" role="search">
         <svg viewBox="0 0 24 24"><path d="m20.9 19.5-5.4-5.4a7 7 0 1 0-1.4 1.4l5.4 5.4zM4.5 10a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0"/></svg>
         <input id="query" type="search" placeholder="Search songs, artists or albums" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
@@ -28,11 +30,16 @@
         <button role="tab" data-tab="songs">Songs</button>
         <button role="tab" data-tab="videos">Videos</button>
         <button role="tab" data-tab="albums">Albums</button>
+        <button role="tab" data-tab="artists">Artists</button>
       </nav>
       <div id="heading"></div>
       <div id="results"></div>
       <div id="end"></div>
     </main>
+    <section id="big" aria-label="Now playing" hidden>
+      <div id="cover"></div>
+      <div id="lyrics"></div>
+    </section>
     <aside id="queue" aria-label="Up next">
       <section><h2>Up next</h2><ol id="picked"></ol></section>
       <section><h2>Autoplay</h2><ol id="upcoming"></ol></section>
@@ -46,8 +53,12 @@
         <span id="time"></span>
       </div>
       <div id="now"></div>
-      <button id="showqueue" class="icon" aria-label="Up next"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-8h4v2h-2v8.5a2.5 2.5 0 1 1-2-2.45z"/></svg></button>
+      <div id="side">
+        <span id="voice"></span>
+        <button id="expand" class="icon" aria-label="Lyrics" title="Lyrics"><svg viewBox="0 0 24 24"><path d="m12 8.6 6 6-1.4 1.4-4.6-4.6L7.4 16 6 14.6z"/></svg></button>
+        <button id="showqueue" class="icon" aria-label="Up next"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-8h4v2h-2v8.5a2.5 2.5 0 1 1-2-2.45z"/></svg></button>
+      </div>
     </footer>
-    <div id="toast" role="status"></div>
+    <div id="toast" role="status"><span></span><button hidden></button></div>
   </body>
 </html>

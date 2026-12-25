@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use crate::music::{self, Page, Song};
 use crate::room::Room;
-use crate::{App, Result, youtube};
+use crate::{App, Result, lyrics, youtube};
 
 #[derive(Deserialize)]
 struct Access {
@@ -25,21 +25,33 @@ struct Access {
 }
 
 #[derive(Deserialize)]
+struct Call {
+  /// Returned with the reply, so the page knows which call it answers.
+  id: u64,
+  #[serde(flatten)]
+  request: Request,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Request {
+  Home,
   Search {
     query: String,
     tab: String,
     next: Option<String>,
-    id: u64,
   },
   Suggest {
     query: String,
-    id: u64,
   },
   Album {
     album: String,
-    id: u64,
+  },
+  Artist {
+    artist: String,
+  },
+  Lyrics {
+    song: Song,
   },
   Add {
     songs: Vec<Song>,
@@ -52,6 +64,9 @@ enum Request {
     seconds: f64,
   },
   Remove {
+    entries: Vec<u64>,
+  },
+  Restore {
     entry: u64,
   },
   Move {
@@ -125,20 +140,23 @@ async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {
       message = socket.recv() => {
         let Some(Ok(message)) = message else { return };
         let Message::Text(text) = message else { continue };
-        let Ok(request) = serde_json::from_str::<Request>(&text) else { continue };
+        let Ok(call) = serde_json::from_str::<Call>(&text) else { continue };
         let (app, room, replies) = (app.clone(), room.clone(), replies.clone());
         tokio::spawn(async move {
-          let reply = match handle(&app, &room, request).await {
-            Ok(Some(reply)) => reply,
-            Ok(None) => return,
-            Err(e) => json!({"type": "error", "message": e.to_string()}),
+          let reply = match handle(&app, &room, call.request).await {
+            Ok(result) => json!({"id": call.id, "result": result}),
+            Err(e) => json!({"id": call.id, "error": e.to_string()}),
           };
           let _ = replies.send(reply).await;
         });
         continue;
       }
       Some(reply) = inbox.recv() => socket.send(Message::text(reply.to_string())).await,
-      Ok(()) = changes.changed() => socket.send(Message::text(room.snapshot().to_string())).await,
+      Ok(()) = changes.changed() => {
+        let mut state = room.snapshot();
+        state["channel"] = json!(room.channel().and_then(|c| app.channel_name(guild, c)));
+        socket.send(Message::text(state.to_string())).await
+      },
       _ = ping.tick() => socket.send(Message::Ping(Default::default())).await,
     };
     if sent.is_err() {
@@ -147,53 +165,38 @@ async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {
   }
 }
 
-async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Option<Value>> {
+async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Value> {
   let channel = || app.voice_channel(room.guild);
-  let results = |id: u64, page: Page| Ok(Some(json!({"type": "results", "id": id, "page": page})));
+  let http = &app.http;
   match request {
-    Request::Search {
-      query,
-      tab,
-      next,
-      id,
-    } => {
-      let page = match link(&app.http, &query).await? {
+    Request::Home => return Ok(room.home().await),
+    Request::Search { query, tab, next } => {
+      let page = match link(http, &query).await? {
         Some(songs) => Page {
           songs,
           ..Page::default()
         },
-        None => music::search(&app.http, &query, &tab, next.as_deref()).await?,
+        None => music::search(http, &query, &tab, next.as_deref()).await?,
       };
-      return results(id, page);
+      return Ok(json!(page));
     }
-    Request::Suggest { query, id } => {
-      let suggestions = music::suggest(&app.http, &query).await?;
-      return Ok(Some(
-        json!({"type": "suggestions", "id": id, "suggestions": suggestions}),
-      ));
-    }
-    Request::Album { album, id } => {
-      let songs = music::album_songs(&app.http, &album).await?;
-      return results(
-        id,
-        Page {
-          songs,
-          ..Page::default()
-        },
-      );
-    }
-    Request::Add { songs, next } => room.add(songs, next, channel()).await?,
+    Request::Suggest { query } => return Ok(json!(music::suggest(http, &query).await?)),
+    Request::Album { album } => return Ok(json!(music::album(http, &album).await?)),
+    Request::Artist { artist } => return Ok(json!(music::artist(http, &artist).await?)),
+    Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await?)),
+    Request::Add { songs, next } => return room.add(songs, next, channel()).await,
     Request::Toggle => room.toggle(channel()).await?,
     Request::Skip => room.skip(),
     Request::Previous => room.previous()?,
     Request::Seek { seconds } => room.seek(seconds)?,
-    Request::Remove { entry } => room.remove(entry),
+    Request::Remove { entries } => room.remove(&entries),
+    Request::Restore { entry } => room.restore(entry),
     Request::Move { entry, before } => room.reorder(entry, before),
     Request::Jump { entry } => room.jump(entry),
     Request::Reconnect => room.reconnect().await?,
     Request::Stop => room.stop().await,
   }
-  Ok(None)
+  Ok(Value::Null)
 }
 
 /// Reads a pasted song or playlist link.

@@ -3,16 +3,27 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use serenity::futures::future::join_all;
 
 use crate::Result;
 use crate::youtube::string;
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Link {
+  pub id: String,
+  pub name: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Song {
   pub id: String,
   pub title: String,
   pub artist: String,
+  /// The artists with a page of their own.
+  pub artists: Vec<Link>,
   pub album: String,
+  pub album_id: String,
   pub length: String,
   pub art: String,
   pub explicit: bool,
@@ -35,18 +46,21 @@ impl Song {
   }
 }
 
+/// An album or artist.
 #[derive(Serialize)]
-pub struct Album {
+pub struct Tile {
   id: String,
   title: String,
   subtitle: String,
   art: String,
+  artist: bool,
 }
 
 #[derive(Default, Serialize)]
 pub struct Page {
+  pub heading: Option<Tile>,
   pub songs: Vec<Song>,
-  pub albums: Vec<Album>,
+  pub tiles: Vec<Tile>,
   pub next: Option<String>,
 }
 
@@ -74,6 +88,7 @@ pub async fn search(http: &Client, query: &str, tab: &str, next: Option<&str>) -
     None => json!({"query": query, "params": match tab {
       "videos" => "EgWKAQIQAWoKEAkQChAFEAMQBA==",
       "albums" => "EgWKAQIYAWoKEAkQChAFEAMQBA==",
+      "artists" => "EgWKAQIgAWoKEAkQChAFEAMQBA==",
       _ => "EgWKAQIIAWoKEAkQBRAKEAMQBA==",
     }}),
   };
@@ -88,10 +103,9 @@ pub async fn search(http: &Client, query: &str, tab: &str, next: Option<&str>) -
     ..Page::default()
   };
   for row in rows {
-    if tab == "albums" {
-      page.albums.extend(album(row));
-    } else {
-      page.songs.extend(song(row));
+    match tab {
+      "albums" | "artists" => page.tiles.extend(tile(row)),
+      _ => page.songs.extend(song(row)),
     }
   }
   Ok(page)
@@ -147,14 +161,92 @@ pub async fn playlist(http: &Client, id: &str) -> Result<Vec<Song>> {
   Ok(rows.into_iter().filter_map(song).collect())
 }
 
-pub async fn album_songs(http: &Client, id: &str) -> Result<Vec<Song>> {
+pub async fn album(http: &Client, id: &str) -> Result<Page> {
   let reply = api(http, "browse", json!({"browseId": id})).await?;
   // The album page lists music videos, while its playlist holds the album versions.
   let link = string(&reply["microformat"]["microformatDataRenderer"]["urlCanonical"]);
   let (_, list) = link
     .split_once("list=")
     .ok_or("That album has no playable songs")?;
-  playlist(http, list).await
+  let heading = find(&reply, "musicResponsiveHeaderRenderer").map(|header| Tile {
+    id: id.into(),
+    title: text(&header["title"]),
+    subtitle: [&header["straplineTextOne"], &header["subtitle"]]
+      .map(|v| text(v).replace(" • ", ", "))
+      .join(", "),
+    art: art(header),
+    artist: false,
+  });
+  Ok(Page {
+    heading,
+    songs: playlist(http, list).await?,
+    ..Page::default()
+  })
+}
+
+/// An artist's top songs, albums and singles.
+pub async fn artist(http: &Client, id: &str) -> Result<Page> {
+  let reply = api(http, "browse", json!({"browseId": id})).await?;
+  let header = reply["header"].as_object().and_then(|h| h.values().next());
+  let heading = header.map(|header| Tile {
+    id: id.into(),
+    title: text(&header["title"]),
+    subtitle: text(&header["monthlyListenerCount"]),
+    art: art(header),
+    artist: true,
+  });
+  let (songs, tiles) = tokio::join!(top_songs(http, &reply), releases(http, &reply));
+  Ok(Page {
+    heading,
+    songs: songs?,
+    tiles,
+    next: None,
+  })
+}
+
+async fn top_songs(http: &Client, reply: &Value) -> Result<Vec<Song>> {
+  const TOP: usize = 10;
+  let Some(shelf) = find(reply, "musicShelfRenderer") else {
+    return Ok(Vec::new());
+  };
+  if let Some(list) = shelf["bottomEndpoint"]["browseEndpoint"]["browseId"]
+    .as_str()
+    .and_then(|id| id.strip_prefix("VL"))
+  {
+    let mut songs = playlist(http, list).await?;
+    songs.truncate(TOP);
+    return Ok(songs);
+  }
+  // The artist page leaves out song lengths, which playback relies on.
+  let mut rows = Vec::new();
+  collect(shelf, "playlistItemData", &mut rows);
+  let songs = rows.iter().map(|row| lookup(http, string(&row["videoId"])));
+  Ok(join_all(songs).await.into_iter().flatten().collect())
+}
+
+async fn releases(http: &Client, reply: &Value) -> Vec<Tile> {
+  let mut shelves = Vec::new();
+  collect(reply, "musicCarouselShelfRenderer", &mut shelves);
+  let shelves = shelves.into_iter().map(async |shelf| {
+    let mut rows = Vec::new();
+    collect(&shelf["contents"], "musicTwoRowItemRenderer", &mut rows);
+    let tiles: Vec<_> = rows.into_iter().filter_map(tile).collect();
+    if !tiles.iter().any(|t| t.id.starts_with("MPRE")) {
+      return Vec::new();
+    }
+    // The shelf holds only the newest releases.
+    let more = find(&shelf["header"], "moreContentButton").and_then(|b| find(b, "browseEndpoint"));
+    let Some(more) = more else { return tiles };
+    let body = json!({"browseId": more["browseId"], "params": more["params"]});
+    let Ok(reply) = api(http, "browse", body).await else {
+      return tiles;
+    };
+    let mut rows = Vec::new();
+    collect(&reply["contents"], "musicTwoRowItemRenderer", &mut rows);
+    let all: Vec<_> = rows.into_iter().filter_map(tile).collect();
+    if all.len() < tiles.len() { tiles } else { all }
+  });
+  join_all(shelves).await.into_iter().flatten().collect()
 }
 
 fn song(row: &Value) -> Option<Song> {
@@ -165,8 +257,13 @@ fn song(row: &Value) -> Option<Song> {
   };
   byline(&mut song, column(row, 1));
   if song.length.is_empty() {
-    // Playlists put the album and length in their own columns.
-    song.album = text(column(row, 2));
+    // Playlists put the album and length in their own columns, sometimes after a play count.
+    let albums = [2, 3].map(|i| column(row, i)).into_iter();
+    let album = albums.filter_map(|c| Some((c, page_id(c, "MUSIC_PAGE_TYPE_ALBUM")?)));
+    if let Some((column, id)) = album.into_iter().next() {
+      song.album = text(column);
+      song.album_id = id;
+    }
     song.length =
       text(&row["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"]);
   }
@@ -177,15 +274,27 @@ fn song(row: &Value) -> Option<Song> {
   Some(song)
 }
 
-fn album(row: &Value) -> Option<Album> {
-  Some(Album {
-    id: row["navigationEndpoint"]["browseEndpoint"]["browseId"]
-      .as_str()?
-      .into(),
-    title: text(column(row, 0)),
-    subtitle: text(column(row, 1)).replace(" • ", ", "),
+fn tile(row: &Value) -> Option<Tile> {
+  let id = row["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
+  let (title, subtitle) = match row.get("title") {
+    Some(title) => (title, &row["subtitle"]),
+    None => (column(row, 0), column(row, 1)),
+  };
+  let artist = page_id(&row["navigationEndpoint"], "MUSIC_PAGE_TYPE_ARTIST").is_some();
+  let subtitle = text(subtitle).replace(" • ", ", ");
+  Some(Tile {
+    id: id.into(),
+    title: text(title),
+    subtitle: subtitle.trim_start_matches("Artist, ").into(),
     art: art(row),
+    artist,
   })
+}
+
+/// The page something links to, if it is of the given type.
+fn page_id(value: &Value, kind: &str) -> Option<String> {
+  find(value, "pageType").filter(|v| *v == kind)?;
+  Some(find(value, "browseId")?.as_str()?.into())
 }
 
 fn details(row: &Value) -> Song {
@@ -199,24 +308,35 @@ fn details(row: &Value) -> Song {
 
 /// Reads "artist • album • length" for songs and "channel • views • length" for videos.
 fn byline(song: &mut Song, value: &Value) {
-  let mut groups = vec![(String::new(), false)];
+  let mut groups = vec![Vec::new()];
   for run in value["runs"].as_array().into_iter().flatten() {
-    let text = string(&run["text"]);
-    if text.trim() == "•" {
-      groups.push(Default::default());
+    if string(&run["text"]).trim() == "•" {
+      groups.push(Vec::new());
     } else if let Some(group) = groups.last_mut() {
-      group.0 += text;
-      group.1 |= find(run, "pageType").is_some_and(|v| v == "MUSIC_PAGE_TYPE_ALBUM");
+      group.push(run);
     }
   }
-  if groups.len() > 1 && matches!(groups[0].0.as_str(), "Song" | "Video") {
+  let name = |group: &[&Value]| group.iter().map(|r| string(&r["text"])).collect::<String>();
+  if groups.len() > 1 && matches!(name(&groups[0]).as_str(), "Song" | "Video") {
     groups.remove(0);
   }
-  for (i, (text, album)) in groups.into_iter().enumerate() {
+  for (i, group) in groups.into_iter().enumerate() {
+    let text = name(&group);
     if i == 0 {
       song.artist = text;
-    } else if album {
+      let artists = group.iter().filter_map(|run| {
+        Some(Link {
+          id: page_id(run, "MUSIC_PAGE_TYPE_ARTIST")?,
+          name: string(&run["text"]).into(),
+        })
+      });
+      song.artists = artists.collect();
+    } else if let Some(id) = group
+      .iter()
+      .find_map(|run| page_id(run, "MUSIC_PAGE_TYPE_ALBUM"))
+    {
       song.album = text;
+      song.album_id = id;
     } else if seconds(&text).is_some() {
       song.length = text;
     } else if text.ends_with("views") || text.ends_with("plays") {
@@ -247,6 +367,7 @@ fn text(value: &Value) -> String {
 
 fn art(row: &Value) -> String {
   find(&row["thumbnail"], "thumbnails")
+    .or_else(|| find(&row["thumbnailRenderer"], "thumbnails"))
     .and_then(|v| v.as_array()?.last()?["url"].as_str())
     .unwrap_or_default()
     .into()

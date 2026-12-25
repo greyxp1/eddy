@@ -1,6 +1,6 @@
 //! One server's queue, playback and autoplay.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -10,20 +10,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
+use serenity::futures::future::join_all;
 use songbird::events::context_data::DisconnectReason;
 use songbird::input::Input;
 use songbird::tracks::{Track, TrackHandle};
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird, TrackEvent};
 use tokio::sync::{OnceCell, watch};
-use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 use crate::Result;
 use crate::music::{self, Song};
 use crate::youtube;
 
-const HISTORY: usize = 200;
+const HISTORY: usize = 500;
 const UPCOMING: usize = 20;
+const SUGGESTED: usize = 12;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -32,6 +33,9 @@ struct Entry {
   song: Song,
   /// Chosen by a person rather than autoplay.
   picked: bool,
+  /// Listened to for a while rather than skipped.
+  #[serde(default)]
+  heard: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -48,6 +52,8 @@ struct State {
   current: Option<Entry>,
   upcoming: Vec<Entry>,
   removed: HashSet<String>,
+  /// Removed songs and their former places, for undoing.
+  trash: VecDeque<(usize, Entry)>,
   downloads: VecDeque<(String, Download)>,
   handle: Option<TrackHandle>,
   channel: Option<ChannelId>,
@@ -71,6 +77,8 @@ pub struct Room {
   state: Mutex<State>,
   joining: tokio::sync::Mutex<()>,
   left: tokio::sync::Notify,
+  /// Suggested songs and the songs they are based on.
+  suggested: tokio::sync::Mutex<(Vec<String>, Vec<Song>)>,
   changes: watch::Sender<()>,
 }
 
@@ -134,6 +142,37 @@ pub fn write(file: &Path, value: &impl Serialize) -> Result<()> {
   Ok(std::fs::rename(&temp, file)?)
 }
 
+type Radio = std::iter::Skip<std::vec::IntoIter<Song>>;
+
+/// Loads the songs related to each of the given ones.
+async fn radios(http: &reqwest::Client, seeds: Vec<String>) -> Vec<Radio> {
+  let radios = seeds.iter().map(|id| music::radio(http, id));
+  let radios = join_all(radios).await.into_iter();
+  let radios = radios.filter_map(|radio| {
+    radio
+      .inspect_err(|e| warn!("cannot load a radio: {e}"))
+      .ok()
+  });
+  // Each starts with the song it is based on.
+  radios.map(|songs| songs.into_iter().skip(1)).collect()
+}
+
+/// Takes acceptable songs from each radio in turn.
+fn blend(radios: &mut [Radio], count: usize, mut accept: impl FnMut(&Song) -> bool) -> Vec<Song> {
+  let mut songs = Vec::new();
+  while songs.len() < count {
+    let before = songs.len();
+    for radio in &mut *radios {
+      // Hour-long mixes are not songs.
+      songs.extend(radio.find(|s| (30..900).contains(&s.seconds()) && accept(s)));
+    }
+    if songs.len() == before {
+      break;
+    }
+  }
+  songs
+}
+
 impl State {
   fn entry(&mut self, song: Song, picked: bool) -> Entry {
     self.entries += 1;
@@ -141,6 +180,7 @@ impl State {
       entry: self.entries,
       song,
       picked,
+      heard: false,
     }
   }
 
@@ -163,13 +203,15 @@ impl State {
   }
 
   fn end_current(&mut self) {
+    let heard = self.position() >= Duration::from_secs(30);
     self.generation += 1;
     self.offset = Duration::ZERO;
     self.since = None;
     if let Some(handle) = self.handle.take() {
       let _ = handle.stop();
     }
-    if let Some(entry) = self.current.take() {
+    if let Some(mut entry) = self.current.take() {
+      entry.heard = heard;
       self.saved.history.push_back(entry);
       if self.saved.history.len() > HISTORY {
         self.saved.history.pop_front();
@@ -212,6 +254,7 @@ impl Room {
       }),
       joining: tokio::sync::Mutex::default(),
       left: tokio::sync::Notify::new(),
+      suggested: tokio::sync::Mutex::default(),
       changes: watch::Sender::new(()),
     });
     room.refill(true);
@@ -238,31 +281,64 @@ impl Room {
 
   pub fn snapshot(&self) -> Value {
     let state = self.state();
-    let mut seen = HashSet::new();
-    let recent: Vec<_> = state
-      .saved
-      .history
-      .iter()
-      .rev()
-      .filter(|e| seen.insert(&e.song.id))
-      .take(50)
-      .collect();
     json!({
       "type": "state",
       "current": state.current,
       "queue": state.saved.queue,
       "upcoming": state.upcoming,
-      "recent": recent,
       "position": state.position().as_secs_f64(),
       "running": state.since.is_some(),
       "paused": state.paused,
+      "alone": state.alone,
       "loading": state.current.is_some() && state.handle.is_none(),
-      "connected": state.channel.is_some(),
       "error": state.error,
     })
   }
 
-  fn channel(&self) -> Option<ChannelId> {
+  /// Suggested, most played and recently played songs.
+  pub async fn home(&self) -> Value {
+    let (seeds, most, recent, mut used) = {
+      let state = self.state();
+      let history = &state.saved.history;
+      let mut counts = HashMap::<_, (u32, &Song)>::new();
+      for entry in history.iter().filter(|e| e.heard) {
+        let (count, song) = counts.entry(&entry.song.id).or_insert((0, &entry.song));
+        *count += 1;
+        *song = &entry.song;
+      }
+      let mut most: Vec<_> = counts
+        .into_values()
+        .filter(|(count, _)| *count > 1)
+        .collect();
+      most.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+      let most: Vec<_> = most.into_iter().take(10).map(|(_, s)| s.clone()).collect();
+      let mut seen = HashSet::new();
+      let recent = history.iter().rev().filter(|e| seen.insert(&e.song.id));
+      let recent: Vec<_> = recent.take(20).map(|e| e.song.clone()).collect();
+      let mut seeds = Vec::new();
+      let picked = history.iter().rev().filter(|e| e.picked).take(3);
+      for song in most.iter().take(3).chain(picked.map(|e| &e.song)) {
+        if !seeds.contains(&song.id) {
+          seeds.push(song.id.clone());
+        }
+      }
+      let used = history.iter().chain(&state.saved.queue);
+      let used = used.chain(&state.upcoming).chain(&state.current);
+      let used: HashSet<_> = used.map(|e| e.song.key()).collect();
+      (seeds, most, recent, used)
+    };
+    let mut suggested = self.suggested.lock().await;
+    if suggested.0 != seeds {
+      let mut radios = radios(&self.http, seeds.clone()).await;
+      let songs = blend(&mut radios, SUGGESTED, |s| used.insert(s.key()));
+      if !songs.is_empty() {
+        *suggested = (seeds, songs);
+      }
+    }
+    json!({"suggested": suggested.1, "most": most, "recent": recent})
+  }
+
+  pub fn channel(&self) -> Option<ChannelId> {
     self.state().channel
   }
 
@@ -356,16 +432,17 @@ impl Room {
     songs: Vec<Song>,
     next: bool,
     channel: Option<ChannelId>,
-  ) -> Result<()> {
+  ) -> Result<Value> {
     self.join(channel).await?;
-    let idle = {
+    let (ids, idle) = {
       let mut state = self.state();
       let entries: Vec<_> = songs.into_iter().map(|s| state.entry(s, true)).collect();
+      let ids: Vec<_> = entries.iter().map(|e| e.entry).collect();
       let at = if next { 0 } else { state.saved.queue.len() };
       state.saved.queue.splice(at..at, entries);
       state.error = None;
       self.save(&state);
-      state.current.is_none()
+      (ids, state.current.is_none())
     };
     if idle {
       self.advance(None);
@@ -374,7 +451,7 @@ impl Room {
       self.preload();
     }
     self.refill(true);
-    Ok(())
+    Ok(json!({"entries": ids, "started": idle}))
   }
 
   pub async fn toggle(self: &Arc<Self>, channel: Option<ChannelId>) -> Result<()> {
@@ -438,19 +515,53 @@ impl Room {
     Ok(())
   }
 
-  pub fn remove(self: &Arc<Self>, entry: u64) {
+  pub fn remove(self: &Arc<Self>, entries: &[u64]) {
     {
       let mut state = self.state();
-      state.saved.queue.retain(|e| e.entry != entry);
-      if let Some(i) = state.upcoming.iter().position(|e| e.entry == entry) {
-        let key = state.upcoming.remove(i).song.key();
-        state.removed.insert(key);
+      let state = &mut *state;
+      for id in entries {
+        for list in [&mut state.saved.queue, &mut state.upcoming] {
+          if let Some(i) = list.iter().position(|e| e.entry == *id) {
+            let entry = list.remove(i);
+            if !entry.picked {
+              state.removed.insert(entry.song.key());
+            }
+            state.trash.push_back((i, entry));
+          }
+        }
       }
-      self.save(&state);
+      while state.trash.len() > 100 {
+        state.trash.pop_front();
+      }
+      self.save(state);
     }
     self.changed();
     self.preload();
     self.refill(false);
+  }
+
+  /// Puts a removed song back where it was.
+  pub fn restore(self: &Arc<Self>, entry: u64) {
+    {
+      let mut state = self.state();
+      let state = &mut *state;
+      let Some(at) = state.trash.iter().position(|(_, e)| e.entry == entry) else {
+        return;
+      };
+      let Some((i, entry)) = state.trash.remove(at) else {
+        return;
+      };
+      state.removed.remove(&entry.song.key());
+      let list = if entry.picked {
+        &mut state.saved.queue
+      } else {
+        &mut state.upcoming
+      };
+      list.insert(i.min(list.len()), entry);
+      self.save(state);
+    }
+    self.changed();
+    self.preload();
   }
 
   /// Moves a song before another one in the queue, or to its end. Autoplay songs join the queue.
@@ -631,19 +742,7 @@ impl Room {
     }
     let room = self.clone();
     tokio::spawn(async move {
-      let mut tasks = JoinSet::new();
-      for (i, id) in seeds.into_iter().enumerate() {
-        let http = room.http.clone();
-        tasks.spawn(async move { (i, music::radio(&http, &id).await) });
-      }
-      let mut radios = Vec::new();
-      for (i, radio) in tasks.join_all().await {
-        match radio {
-          Ok(songs) => radios.push((i, songs.into_iter().skip(1))),
-          Err(e) => warn!("cannot load a radio: {e}"),
-        }
-      }
-      radios.sort_by_key(|(i, _)| *i);
+      let mut radios = radios(&room.http, seeds).await;
       let start = {
         let mut state = room.state();
         if state.refill != refill {
@@ -659,24 +758,13 @@ impl Room {
           .chain(&state.current)
           .map(|e| e.song.key())
           .collect();
-        while state.upcoming.len() < UPCOMING {
-          let mut found = false;
-          for (_, radio) in &mut radios {
-            let song = radio.find(|s| {
-              // Hour-long mixes are not songs.
-              (30..900).contains(&s.seconds())
-                && !state.removed.contains(&s.key())
-                && used.insert(s.key())
-            });
-            if let Some(song) = song {
-              found = true;
-              let entry = state.entry(song, false);
-              state.upcoming.push(entry);
-            }
-          }
-          if !found {
-            break;
-          }
+        let count = UPCOMING.saturating_sub(state.upcoming.len());
+        let songs = blend(&mut radios, count, |s| {
+          !state.removed.contains(&s.key()) && used.insert(s.key())
+        });
+        for song in songs {
+          let entry = state.entry(song, false);
+          state.upcoming.push(entry);
         }
         state.channel.is_some() && state.current.is_none() && !state.upcoming.is_empty()
       };

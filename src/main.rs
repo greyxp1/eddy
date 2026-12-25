@@ -1,3 +1,4 @@
+mod lyrics;
 mod music;
 mod room;
 mod web;
@@ -53,6 +54,11 @@ impl App {
     }
     let (channel, _) = people.into_iter().max_by_key(|(_, count)| *count)?;
     Some(channel)
+  }
+
+  fn channel_name(&self, guild: GuildId, channel: ChannelId) -> Option<String> {
+    let guild = self.ctx.get()?.cache.guild(guild)?;
+    Some(guild.channels.get(&channel)?.name.clone())
   }
 
   fn server(&self, key: &str) -> Option<GuildId> {
