@@ -75,10 +75,8 @@ main { grid-area: main; overflow-y: auto; padding: 0 16px 16px; }
 .title .badge, h1 .badge { margin: 0 0 0 6px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 20px 16px; padding: 8px; }
 .tile { min-width: 0; border-radius: 6px; text-align: left; cursor: pointer; }
-.frame { position: relative; margin-bottom: 8px; }
-.tile .art { display: block; width: 100%; height: auto; aspect-ratio: 1; }
+.tile .art { display: block; width: 100%; height: auto; aspect-ratio: 1; margin-bottom: 8px; }
 .tile:hover .art { opacity: .75; }
-.tile .icon { position: absolute; right: 8px; bottom: 8px; background: #030303cc; }
 .tile.round { text-align: center; }
 .tile b, .tile small, .meta b, .meta small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile b { font-weight: 500; }
@@ -94,6 +92,7 @@ main { grid-area: main; overflow-y: auto; padding: 0 16px 16px; }
 #lyrics .timed { color: #ffffff59; cursor: pointer; transition: color .2s; }
 #lyrics .timed:hover { color: #ffffffa6; }
 #lyrics .sung { color: #fff; }
+#lyrics .sung .word { color: transparent; background: linear-gradient(90deg, #fff var(--sung), #ffffff59 var(--sung)); background-clip: text; }
 #lyrics .note { color: var(--dim); font-size: 16px; font-weight: 400; }
 #lyrics.timed { padding-top: 30vh; }
 
@@ -130,10 +129,9 @@ footer { grid-area: footer; position: relative; display: grid; grid-template-col
 #now .art, #now b { cursor: pointer; }
 .loading #now { opacity: .6; }
 #side { display: flex; justify-content: end; align-items: center; gap: 4px; min-width: 0; }
-#voice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: 13px; }
-#expand svg { transition: rotate .15s; }
-.expanded #expand svg { rotate: 180deg; }
 #showqueue { display: none; }
+#voice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: 13px; }
+.expanded #showqueue { display: none; }
 
 #toast { display: flex; gap: 16px; position: fixed; left: 50%; bottom: 88px; translate: -50% 12px; max-width: 90vw; padding: 10px 16px; border-radius: 8px; background: #fff; color: #030303; opacity: 0; pointer-events: none; transition: .15s; }
 #toast button { flex: none; color: #c00028; font-weight: 700; }

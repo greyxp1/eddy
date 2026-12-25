@@ -1,6 +1,6 @@
 //! One server's queue, playback and autoplay.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -22,9 +22,8 @@ use crate::Result;
 use crate::music::{self, Song};
 use crate::youtube;
 
-const HISTORY: usize = 500;
+const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
-const SUGGESTED: usize = 12;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -33,9 +32,6 @@ struct Entry {
   song: Song,
   /// Chosen by a person rather than autoplay.
   picked: bool,
-  /// Listened to for a while rather than skipped.
-  #[serde(default)]
-  heard: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -77,8 +73,6 @@ pub struct Room {
   state: Mutex<State>,
   joining: tokio::sync::Mutex<()>,
   left: tokio::sync::Notify,
-  /// Suggested songs and the songs they are based on.
-  suggested: tokio::sync::Mutex<(Vec<String>, Vec<Song>)>,
   changes: watch::Sender<()>,
 }
 
@@ -180,7 +174,6 @@ impl State {
       entry: self.entries,
       song,
       picked,
-      heard: false,
     }
   }
 
@@ -203,15 +196,13 @@ impl State {
   }
 
   fn end_current(&mut self) {
-    let heard = self.position() >= Duration::from_secs(30);
     self.generation += 1;
     self.offset = Duration::ZERO;
     self.since = None;
     if let Some(handle) = self.handle.take() {
       let _ = handle.stop();
     }
-    if let Some(mut entry) = self.current.take() {
-      entry.heard = heard;
+    if let Some(entry) = self.current.take() {
       self.saved.history.push_back(entry);
       if self.saved.history.len() > HISTORY {
         self.saved.history.pop_front();
@@ -254,7 +245,6 @@ impl Room {
       }),
       joining: tokio::sync::Mutex::default(),
       left: tokio::sync::Notify::new(),
-      suggested: tokio::sync::Mutex::default(),
       changes: watch::Sender::new(()),
     });
     room.refill(true);
@@ -293,49 +283,6 @@ impl Room {
       "loading": state.current.is_some() && state.handle.is_none(),
       "error": state.error,
     })
-  }
-
-  /// Suggested, most played and recently played songs.
-  pub async fn home(&self) -> Value {
-    let (seeds, most, recent, mut used) = {
-      let state = self.state();
-      let history = &state.saved.history;
-      let mut counts = HashMap::<_, (u32, &Song)>::new();
-      for entry in history.iter().filter(|e| e.heard) {
-        let (count, song) = counts.entry(&entry.song.id).or_insert((0, &entry.song));
-        *count += 1;
-        *song = &entry.song;
-      }
-      let mut most: Vec<_> = counts
-        .into_values()
-        .filter(|(count, _)| *count > 1)
-        .collect();
-      most.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
-      let most: Vec<_> = most.into_iter().take(10).map(|(_, s)| s.clone()).collect();
-      let mut seen = HashSet::new();
-      let recent = history.iter().rev().filter(|e| seen.insert(&e.song.id));
-      let recent: Vec<_> = recent.take(20).map(|e| e.song.clone()).collect();
-      let mut seeds = Vec::new();
-      let picked = history.iter().rev().filter(|e| e.picked).take(3);
-      for song in most.iter().take(3).chain(picked.map(|e| &e.song)) {
-        if !seeds.contains(&song.id) {
-          seeds.push(song.id.clone());
-        }
-      }
-      let used = history.iter().chain(&state.saved.queue);
-      let used = used.chain(&state.upcoming).chain(&state.current);
-      let used: HashSet<_> = used.map(|e| e.song.key()).collect();
-      (seeds, most, recent, used)
-    };
-    let mut suggested = self.suggested.lock().await;
-    if suggested.0 != seeds {
-      let mut radios = radios(&self.http, seeds.clone()).await;
-      let songs = blend(&mut radios, SUGGESTED, |s| used.insert(s.key()));
-      if !songs.is_empty() {
-        *suggested = (seeds, songs);
-      }
-    }
-    json!({"suggested": suggested.1, "most": most, "recent": recent})
   }
 
   pub fn channel(&self) -> Option<ChannelId> {

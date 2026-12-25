@@ -35,7 +35,6 @@ struct Call {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Request {
-  Home,
   Search {
     query: String,
     tab: String,
@@ -169,7 +168,6 @@ async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Value> 
   let channel = || app.voice_channel(room.guild);
   let http = &app.http;
   match request {
-    Request::Home => return Ok(room.home().await),
     Request::Search { query, tab, next } => {
       let page = match link(http, &query).await? {
         Some(songs) => Page {
@@ -183,7 +181,7 @@ async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Value> 
     Request::Suggest { query } => return Ok(json!(music::suggest(http, &query).await?)),
     Request::Album { album } => return Ok(json!(music::album(http, &album).await?)),
     Request::Artist { artist } => return Ok(json!(music::artist(http, &artist).await?)),
-    Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await?)),
+    Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await)),
     Request::Add { songs, next } => return room.add(songs, next, channel()).await,
     Request::Toggle => room.toggle(channel()).await?,
     Request::Skip => room.skip(),
