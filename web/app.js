@@ -344,6 +344,8 @@ document.onkeydown = (event) => {
 
 // An installed player opens without its link, so the last one that worked is remembered.
 const key = location.hash.slice(1) || localStorage.link || "";
+// Opening a link in a tab that already shows the player only changes the hash.
+onhashchange = () => location.reload();
 
 let failures = 0;
 function connect() {
