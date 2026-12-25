@@ -12,9 +12,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use serenity::all::{GuildId, UserId};
+use serenity::all::GuildId;
 use tokio::sync::mpsc;
-use tracing::warn;
 
 use crate::music::{self, Page, Song};
 use crate::room::Room;
@@ -62,9 +61,6 @@ enum Request {
   Jump {
     entry: u64,
   },
-  Matched {
-    on: bool,
-  },
   Reconnect,
   Stop,
 }
@@ -98,26 +94,15 @@ async fn socket(
   Query(access): Query<Access>,
   upgrade: WebSocketUpgrade,
 ) -> Response {
-  match authorize(&app, &access.key).await {
-    Ok((guild, user)) => upgrade
-      .max_message_size(1024 * 1024)
-      .on_upgrade(move |socket| run(app, guild, user, socket)),
-    Err(e) => {
-      warn!("refused a player: {e}");
-      StatusCode::FORBIDDEN.into_response()
-    }
-  }
+  let Some(guild) = app.server(&access.key) else {
+    return StatusCode::FORBIDDEN.into_response();
+  };
+  upgrade
+    .max_message_size(1024 * 1024)
+    .on_upgrade(move |socket| run(app, guild, socket))
 }
 
-async fn authorize(app: &App, key: &str) -> Result<(GuildId, UserId)> {
-  let (guild, user) = app.person(key).ok_or("unknown link")?;
-  // Links are permanent, so they must stop working for people who leave the server.
-  let ctx = app.ctx.get().ok_or("still starting")?;
-  ctx.http.get_member(guild, user).await?;
-  Ok((guild, user))
-}
-
-async fn run(app: Arc<App>, guild: GuildId, user: UserId, mut socket: WebSocket) {
+async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {
   let room = app.room(guild);
   let mut changes = room.watch();
   changes.mark_changed();
@@ -132,7 +117,7 @@ async fn run(app: Arc<App>, guild: GuildId, user: UserId, mut socket: WebSocket)
         let Ok(request) = serde_json::from_str::<Request>(&text) else { continue };
         let (app, room, replies) = (app.clone(), room.clone(), replies.clone());
         tokio::spawn(async move {
-          let reply = match handle(&app, &room, user, request).await {
+          let reply = match handle(&app, &room, request).await {
             Ok(Some(reply)) => reply,
             Ok(None) => return,
             Err(e) => json!({"type": "error", "message": e.to_string()}),
@@ -151,13 +136,8 @@ async fn run(app: Arc<App>, guild: GuildId, user: UserId, mut socket: WebSocket)
   }
 }
 
-async fn handle(
-  app: &App,
-  room: &Arc<Room>,
-  user: UserId,
-  request: Request,
-) -> Result<Option<Value>> {
-  let channel = || app.voice_channel(room.guild, user);
+async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Option<Value>> {
+  let channel = || app.voice_channel(room.guild);
   let results = |id: u64, page: Page| Ok(Some(json!({"type": "results", "id": id, "page": page})));
   match request {
     Request::Search {
@@ -199,7 +179,6 @@ async fn handle(
     Request::Remove { entry } => room.remove(entry),
     Request::Move { entry, before } => room.reorder(entry, before),
     Request::Jump { entry } => room.jump(entry),
-    Request::Matched { on } => room.set_matched(on),
     Request::Reconnect => room.reconnect().await?,
     Request::Stop => room.stop().await,
   }

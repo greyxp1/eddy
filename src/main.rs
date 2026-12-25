@@ -12,7 +12,7 @@ use room::Room;
 use serenity::all::{
   ChannelId, Command, CommandInteraction, Context, CreateActionRow, CreateButton, CreateCommand,
   CreateInteractionResponse, CreateInteractionResponseMessage, EventHandler, GatewayIntents,
-  GuildId, InstallationContext, Interaction, InteractionContext, Ready, UserId, VoiceState,
+  GuildId, InstallationContext, Interaction, InteractionContext, Ready, VoiceState,
 };
 use serenity::async_trait;
 use songbird::{SerenityInit, Songbird};
@@ -26,8 +26,8 @@ pub struct App {
   voice: Arc<Songbird>,
   ctx: OnceLock<Context>,
   rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
-  /// Each person's permanent player link in each server.
-  links: Mutex<HashMap<String, (GuildId, UserId)>>,
+  /// The permanent player link of each server.
+  links: Mutex<HashMap<String, GuildId>>,
   state: PathBuf,
   url: String,
 }
@@ -44,25 +44,31 @@ impl App {
       .clone()
   }
 
-  fn voice_channel(&self, guild: GuildId, user: UserId) -> Option<ChannelId> {
+  /// The voice channel with the most people in it.
+  fn voice_channel(&self, guild: GuildId) -> Option<ChannelId> {
     let guild = self.ctx.get()?.cache.guild(guild)?;
-    guild.voice_states.get(&user)?.channel_id
+    let mut people = HashMap::<_, u32>::new();
+    for channel in guild.voice_states.values().filter_map(|v| v.channel_id) {
+      *people.entry(channel).or_default() += 1;
+    }
+    let (channel, _) = people.into_iter().max_by_key(|(_, count)| *count)?;
+    Some(channel)
   }
 
-  fn person(&self, key: &str) -> Option<(GuildId, UserId)> {
+  fn server(&self, key: &str) -> Option<GuildId> {
     self.links.lock().unwrap().get(key).copied()
   }
 
-  fn link(&self, guild: GuildId, user: UserId) -> Result<String> {
+  fn link(&self, guild: GuildId) -> Result<String> {
     let mut links = self.links.lock().unwrap();
-    let known = links.iter().find(|(_, person)| **person == (guild, user));
+    let known = links.iter().find(|(_, server)| **server == guild);
     let key = if let Some((key, _)) = known {
       key.clone()
     } else {
       let mut bytes = [0; 16];
       std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
       let key = format!("{:032x}", u128::from_ne_bytes(bytes));
-      links.insert(key.clone(), (guild, user));
+      links.insert(key.clone(), guild);
       room::write(&self.state.join("links.json"), &*links)?;
       key
     };
@@ -71,11 +77,10 @@ impl App {
 
   async fn play(&self, ctx: &Context, command: &CommandInteraction) -> Result<()> {
     let guild = command.guild_id.ok_or("used outside a server")?;
-    let button = CreateButton::new_link(self.link(guild, command.user.id)?).label("Open player");
+    let button = CreateButton::new_link(self.link(guild)?).label("Open player");
     let reply = CreateInteractionResponseMessage::new()
-      .content("This is your own link. Bookmark it, and don't share it.")
-      .components(vec![CreateActionRow::Buttons(vec![button])])
-      .ephemeral(true);
+      .content("Search and queue music here. This link is the same for everyone in the server.")
+      .components(vec![CreateActionRow::Buttons(vec![button])]);
     let reply = CreateInteractionResponse::Message(reply);
     Ok(command.create_response(&ctx.http, reply).await?)
   }

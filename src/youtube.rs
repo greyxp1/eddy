@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use reqwest::Client;
 use reqwest::header::RANGE;
 use serde_json::{Value, json};
@@ -9,14 +11,7 @@ use crate::Result;
 const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const CHUNK: usize = 4 * 1024 * 1024;
 
-pub struct Audio {
-  /// Volume that brings the track to the shared loudness target.
-  pub gain: f32,
-  pub data: std::sync::Arc<[u8]>,
-}
-
 struct Source {
-  gain: f32,
   url: String,
   size: usize,
 }
@@ -36,18 +31,13 @@ pub fn video_id(link: &str) -> Option<&str> {
 }
 
 /// Downloads the whole track, since Songbird treats a read error as the end of the song.
-pub async fn download(http: &Client, id: &str) -> Result<Audio> {
+pub async fn download(http: &Client, id: &str) -> Result<Arc<[u8]>> {
   let mut tries = 0;
   loop {
     tries += 1;
     let source = resolve(http, id).await?;
     match fetch(http, &source).await {
-      Ok(data) => {
-        return Ok(Audio {
-          gain: source.gain,
-          data: data.into(),
-        });
-      }
+      Ok(audio) => return Ok(audio.into()),
       // Some URLs are refused after the first chunk, which a newly resolved one fixes.
       Err(e) if tries < 6 => warn!("download attempt {tries} for {id} failed: {e}"),
       Err(e) => return Err(e),
@@ -141,13 +131,7 @@ async fn resolve(http: &Client, id: &str) -> Result<Source> {
       )
     })
     .ok_or("no direct Opus audio available")?;
-  let config = &reply["playerConfig"]["audioConfig"];
-  let loudness = format["loudnessDb"]
-    .as_f64()
-    .or_else(|| config["loudnessDb"].as_f64())
-    .unwrap_or_default();
   Ok(Source {
-    gain: 10f32.powf(-(loudness as f32 + 6.) / 20.).clamp(0.1, 1.42),
     url: string(&format["url"]).into(),
     size: string(&format["contentLength"]).parse()?,
   })

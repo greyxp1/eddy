@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
-use songbird::driver::Bitrate;
 use songbird::events::context_data::DisconnectReason;
 use songbird::input::Input;
 use songbird::tracks::{Track, TrackHandle};
@@ -21,7 +20,7 @@ use tracing::{error, info, warn};
 
 use crate::Result;
 use crate::music::{self, Song};
-use crate::youtube::{self, Audio};
+use crate::youtube;
 
 const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
@@ -39,10 +38,9 @@ struct Entry {
 struct Saved {
   history: VecDeque<Entry>,
   queue: Vec<Entry>,
-  matched: bool,
 }
 
-type Download = Arc<OnceCell<Audio>>;
+type Download = Arc<OnceCell<Arc<[u8]>>>;
 
 #[derive(Default)]
 struct State {
@@ -52,7 +50,6 @@ struct State {
   removed: HashSet<String>,
   downloads: VecDeque<(String, Download)>,
   handle: Option<TrackHandle>,
-  gain: f32,
   channel: Option<ChannelId>,
   paused: bool,
   alone: bool,
@@ -165,11 +162,6 @@ impl State {
     }
   }
 
-  /// Songbird forwards the original Opus packets only at a volume of exactly 1.
-  fn volume(&self) -> f32 {
-    if self.saved.matched { self.gain } else { 1. }
-  }
-
   fn end_current(&mut self) {
     self.generation += 1;
     self.offset = Duration::ZERO;
@@ -265,7 +257,6 @@ impl Room {
       "running": state.since.is_some(),
       "paused": state.paused,
       "loading": state.current.is_some() && state.handle.is_none(),
-      "matched": state.saved.matched,
       "connected": state.channel.is_some(),
       "error": state.error,
     })
@@ -284,7 +275,6 @@ impl Room {
     let channel = channel.ok_or("Join a voice channel first")?;
     let call = self.voice.join(self.guild, channel).await?;
     let mut call = call.lock().await;
-    call.set_bitrate(Bitrate::Bits(256_000));
     call.remove_all_global_events();
     for event in [
       CoreEvent::DriverConnect,
@@ -448,18 +438,6 @@ impl Room {
     Ok(())
   }
 
-  pub fn set_matched(&self, matched: bool) {
-    {
-      let mut state = self.state();
-      state.saved.matched = matched;
-      if let Some(handle) = &state.handle {
-        let _ = handle.set_volume(state.volume());
-      }
-      self.save(&state);
-    }
-    self.changed();
-  }
-
   pub fn remove(self: &Arc<Self>, entry: u64) {
     {
       let mut state = self.state();
@@ -565,8 +543,8 @@ impl Room {
         if state.generation != generation {
           return;
         }
-        state.gain = audio.gain;
-        let track = Track::from(Input::from(audio.data.clone())).volume(state.volume());
+        // Songbird forwards the original Opus packets while the volume stays untouched.
+        let track = Track::from(Input::from(audio.clone()));
         let handle = call.play(track.pause());
         for event in [TrackEvent::End, TrackEvent::Error] {
           let ended = Ended {

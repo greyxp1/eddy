@@ -315,7 +315,6 @@ function renderPlayer() {
   document.body.classList.toggle("loading", state.loading);
   $("toggle").setAttribute("aria-label", song && !state.paused ? "Pause" : "Play");
   $("seek").disabled = !song || state.loading;
-  $("matched").checked = state.matched;
   $("now").replaceChildren(
     ...(song ? [art({ ...song, video: false }, 96), el("div", { className: "meta" }, title(song, "b"), el("small", {}, [song.artist, song.album].filter(Boolean).join(", ")))] : []),
   );
@@ -329,7 +328,6 @@ for (const action of ["previous", "toggle", "skip", "reconnect", "stop"]) {
     if ($("menu").matches(":popover-open")) $("menu").hidePopover();
   };
 }
-$("matched").onchange = () => send({ type: "matched", on: $("matched").checked });
 
 document.onkeydown = (event) => {
   if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, button")) return;
