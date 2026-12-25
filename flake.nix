@@ -43,14 +43,10 @@
           type = lib.types.path;
           description = "File holding the Discord bot token.";
         };
-        url = lib.mkOption {
-          type = lib.types.str;
-          example = "https://example.com/jukebox";
-          description = "Public address that a reverse proxy serves the player from.";
-        };
         listenAddress = lib.mkOption {
           type = lib.types.str;
           default = "127.0.0.1:8098";
+          description = "Address of the player, which a public reverse proxy must serve to Discord.";
         };
       };
 
@@ -68,7 +64,6 @@
           after = ["network-online.target"];
           environment = {
             JUKEBOX_LISTEN = cfg.listenAddress;
-            JUKEBOX_URL = cfg.url;
             JUKEBOX_TOKEN_FILE = "%d/token";
             JUKEBOX_STATE = "%S/jukebox";
           };

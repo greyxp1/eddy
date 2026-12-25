@@ -1,27 +1,39 @@
 //! The player page and its socket.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use ed25519_dalek::Signature;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use serenity::all::GuildId;
+use serenity::all::{GuildId, UserId};
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use crate::music::{self, Page, Song};
-use crate::room::Room;
+use crate::room::{Person, Room};
 use crate::{App, Result, lyrics, youtube};
 
 #[derive(Deserialize)]
 struct Access {
-  key: String,
+  session: String,
+}
+
+/// What Discord vouches for about a request.
+#[derive(Deserialize)]
+struct Vouched {
+  user_id: UserId,
+  guild_id: Option<GuildId>,
+  expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -100,18 +112,40 @@ pub fn router(app: Arc<App>) -> Router {
       file("text/javascript", include_str!("../web/app.js")),
     )
     .route(
-      "/manifest.json",
-      file(
-        "application/manifest+json",
-        include_str!("../web/manifest.json"),
-      ),
-    )
-    .route(
       "/icon.svg",
       file("image/svg+xml", include_str!("../web/icon.svg")),
     )
+    .route("/session", get(session))
     .route("/ws", get(socket))
     .with_state(app)
+}
+
+/// Exchanges Discord's signature, which only requests from inside Discord carry, for a session.
+async fn session(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+  match vouched(&app, &headers) {
+    Ok(secret) => secret.into_response(),
+    Err(e) => {
+      warn!("refused a player: {e}");
+      StatusCode::FORBIDDEN.into_response()
+    }
+  }
+}
+
+fn vouched(app: &App, headers: &HeaderMap) -> Result<String> {
+  let header = |name| {
+    let value = headers.get(name).ok_or("not signed by Discord")?;
+    Ok::<_, crate::Error>(BASE64_STANDARD.decode(value)?)
+  };
+  let payload = header("x-discord-proxy-payload")?;
+  let signature = Signature::from_slice(&header("x-signature-ed25519")?)?;
+  let key = app.key.get().ok_or("still starting")?;
+  key.verify_strict(&payload, &signature)?;
+  let vouched: Vouched = serde_json::from_slice(&payload)?;
+  if SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() > vouched.expires_at {
+    return Err("the signature has expired".into());
+  }
+  let guild = vouched.guild_id.ok_or("opened outside a server")?;
+  app.new_session(guild, vouched.user_id)
 }
 
 async fn socket(
@@ -119,15 +153,26 @@ async fn socket(
   Query(access): Query<Access>,
   upgrade: WebSocketUpgrade,
 ) -> Response {
-  let Some(guild) = app.server(&access.key) else {
+  let Some((guild, user)) = app.take_session(&access.session) else {
     return StatusCode::FORBIDDEN.into_response();
   };
   upgrade
     .max_message_size(1024 * 1024)
-    .on_upgrade(move |socket| run(app, guild, socket))
+    .on_upgrade(move |socket| run(app, guild, user, socket))
 }
 
-async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {
+async fn person(app: &App, guild: GuildId, user: UserId) -> Option<Person> {
+  let member = app.ctx.get()?.http.get_member(guild, user).await;
+  let member = member.inspect_err(|e| warn!("cannot look up a member: {e}"));
+  let member = member.ok()?;
+  Some(Person {
+    name: member.display_name().into(),
+    avatar: member.face(),
+  })
+}
+
+async fn run(app: Arc<App>, guild: GuildId, user: UserId, mut socket: WebSocket) {
+  let person = person(&app, guild, user).await;
   let room = app.room(guild);
   let mut changes = room.watch();
   changes.mark_changed();
@@ -141,8 +186,9 @@ async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {
         let Message::Text(text) = message else { continue };
         let Ok(call) = serde_json::from_str::<Call>(&text) else { continue };
         let (app, room, replies) = (app.clone(), room.clone(), replies.clone());
+        let person = person.clone();
         tokio::spawn(async move {
-          let reply = match handle(&app, &room, call.request).await {
+          let reply = match handle(&app, &room, user, person, call.request).await {
             Ok(result) => json!({"id": call.id, "result": result}),
             Err(e) => json!({"id": call.id, "error": e.to_string()}),
           };
@@ -164,8 +210,14 @@ async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {
   }
 }
 
-async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Value> {
-  let channel = || app.voice_channel(room.guild);
+async fn handle(
+  app: &App,
+  room: &Arc<Room>,
+  user: UserId,
+  person: Option<Person>,
+  request: Request,
+) -> Result<Value> {
+  let channel = || app.voice_channel(room.guild, user);
   let http = &app.http;
   match request {
     Request::Search { query, tab, next } => {
@@ -182,15 +234,15 @@ async fn handle(app: &App, room: &Arc<Room>, request: Request) -> Result<Value> 
     Request::Album { album } => return Ok(json!(music::album(http, &album).await?)),
     Request::Artist { artist } => return Ok(json!(music::artist(http, &artist).await?)),
     Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await)),
-    Request::Add { songs, next } => return room.add(songs, next, channel()).await,
+    Request::Add { songs, next } => return room.add(songs, next, channel(), person).await,
     Request::Toggle => room.toggle(channel()).await?,
     Request::Skip => room.skip(),
     Request::Previous => room.previous()?,
     Request::Seek { seconds } => room.seek(seconds)?,
     Request::Remove { entries } => room.remove(&entries),
     Request::Restore { entry } => room.restore(entry),
-    Request::Move { entry, before } => room.reorder(entry, before),
-    Request::Jump { entry } => room.jump(entry),
+    Request::Move { entry, before } => room.reorder(entry, before, person),
+    Request::Jump { entry } => room.jump(entry, person),
     Request::Reconnect => room.reconnect().await?,
     Request::Stop => room.stop().await,
   }

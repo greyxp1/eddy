@@ -7,13 +7,13 @@
     <meta name="referrer" content="no-referrer">
     <title>Jukebox</title>
     <link rel="icon" href="icon.svg">
-    <link rel="manifest" href="manifest.json">
     <link rel="stylesheet" href="style.css">
     <script src="app.js" defer></script>
   </head>
   <body>
     <header>
       <button id="home" aria-label="Now playing"><img src="icon.svg" alt=""></button>
+      <button id="back" class="icon" aria-label="Back" hidden><svg viewBox="0 0 24 24"><path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg></button>
       <form id="search" role="search">
         <svg viewBox="0 0 24 24"><path d="m20.9 19.5-5.4-5.4a7 7 0 1 0-1.4 1.4l5.4 5.4zM4.5 10a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0"/></svg>
         <input id="query" type="search" placeholder="Search songs, artists or albums" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">

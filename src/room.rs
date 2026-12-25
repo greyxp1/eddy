@@ -26,12 +26,20 @@ const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Person {
+  pub name: String,
+  pub avatar: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Entry {
   entry: u64,
   #[serde(flatten)]
   song: Song,
   /// Chosen by a person rather than autoplay.
   picked: bool,
+  /// Who chose it.
+  by: Option<Person>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -168,12 +176,13 @@ fn blend(radios: &mut [Radio], count: usize, mut accept: impl FnMut(&Song) -> bo
 }
 
 impl State {
-  fn entry(&mut self, song: Song, picked: bool) -> Entry {
+  fn entry(&mut self, song: Song, picked: bool, by: Option<Person>) -> Entry {
     self.entries += 1;
     Entry {
       entry: self.entries,
       song,
       picked,
+      by,
     }
   }
 
@@ -285,6 +294,13 @@ impl Room {
     })
   }
 
+  /// The playing song's title and artist.
+  pub fn current(&self) -> Option<String> {
+    let state = self.state();
+    let song = &state.current.as_ref()?.song;
+    Some(format!("{}, {}", song.title, song.artist))
+  }
+
   pub fn channel(&self) -> Option<ChannelId> {
     self.state().channel
   }
@@ -379,11 +395,15 @@ impl Room {
     songs: Vec<Song>,
     next: bool,
     channel: Option<ChannelId>,
+    by: Option<Person>,
   ) -> Result<Value> {
     self.join(channel).await?;
     let (ids, idle) = {
       let mut state = self.state();
-      let entries: Vec<_> = songs.into_iter().map(|s| state.entry(s, true)).collect();
+      let entries: Vec<_> = songs
+        .into_iter()
+        .map(|s| state.entry(s, true, by.clone()))
+        .collect();
       let ids: Vec<_> = entries.iter().map(|e| e.entry).collect();
       let at = if next { 0 } else { state.saved.queue.len() };
       state.saved.queue.splice(at..at, entries);
@@ -512,7 +532,7 @@ impl Room {
   }
 
   /// Moves a song before another one in the queue, or to its end. Autoplay songs join the queue.
-  pub fn reorder(self: &Arc<Self>, entry: u64, before: Option<u64>) {
+  pub fn reorder(self: &Arc<Self>, entry: u64, before: Option<u64>, by: Option<Person>) {
     {
       let mut state = self.state();
       let state = &mut *state;
@@ -523,7 +543,10 @@ impl Room {
           Some(list.remove(i))
         });
       let Some(mut moved) = moved else { return };
-      moved.picked = true;
+      if !moved.picked {
+        moved.picked = true;
+        moved.by = by;
+      }
       let queue = &mut state.saved.queue;
       let at = before
         .and_then(|id| queue.iter().position(|e| e.entry == id))
@@ -536,10 +559,10 @@ impl Room {
   }
 
   /// Skips straight to a queued or upcoming song.
-  pub fn jump(self: &Arc<Self>, entry: u64) {
+  pub fn jump(self: &Arc<Self>, entry: u64, by: Option<Person>) {
     let first = self.state().saved.queue.first().map(|e| e.entry);
     if first != Some(entry) {
-      self.reorder(entry, first);
+      self.reorder(entry, first, by);
     }
     if self
       .state()
@@ -710,7 +733,7 @@ impl Room {
           !state.removed.contains(&s.key()) && used.insert(s.key())
         });
         for song in songs {
-          let entry = state.entry(song, false);
+          let entry = state.entry(song, false, None);
           state.upcoming.push(entry);
         }
         state.channel.is_some() && state.current.is_none() && !state.upcoming.is_empty()

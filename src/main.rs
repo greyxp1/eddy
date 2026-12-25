@@ -8,52 +8,53 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use ed25519_dalek::VerifyingKey;
 use room::Room;
+use serde_json::json;
 use serenity::all::{
-  ChannelId, Command, CommandInteraction, Context, CreateActionRow, CreateButton, CreateCommand,
-  CreateInteractionResponse, CreateInteractionResponseMessage, EventHandler, GatewayIntents,
-  GuildId, InstallationContext, Interaction, InteractionContext, Ready, VoiceState,
+  ActivityData, ChannelId, Command, CommandType, Context, CreateCommand, EntryPointHandlerType,
+  EventHandler, GatewayIntents, GuildId, InstallationContext, Interaction, InteractionContext,
+  Ready, UserId, VoiceState,
 };
 use serenity::async_trait;
 use songbird::{SerenityInit, Songbird};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
 
 pub struct App {
   http: reqwest::Client,
   voice: Arc<Songbird>,
   ctx: OnceLock<Context>,
   rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
-  /// The permanent player link of each server.
-  links: Mutex<HashMap<String, GuildId>>,
+  /// Checks what Discord says about who opened a player.
+  key: OnceLock<VerifyingKey>,
+  /// People about to connect, by the secret their player was given.
+  sessions: Mutex<HashMap<String, (Instant, GuildId, UserId)>>,
   state: PathBuf,
-  url: String,
 }
 
 impl App {
-  fn room(&self, guild: GuildId) -> Arc<Room> {
+  fn room(self: &Arc<Self>, guild: GuildId) -> Arc<Room> {
     let mut rooms = self.rooms.lock().unwrap();
     rooms
       .entry(guild)
       .or_insert_with(|| {
         let file = self.state.join(format!("{guild}.json"));
-        Room::new(guild, self.voice.clone(), self.http.clone(), file)
+        let room = Room::new(guild, self.voice.clone(), self.http.clone(), file);
+        tokio::spawn(self.clone().follow(room.clone()));
+        room
       })
       .clone()
   }
 
-  /// The voice channel with the most people in it.
-  fn voice_channel(&self, guild: GuildId) -> Option<ChannelId> {
+  fn voice_channel(&self, guild: GuildId, user: UserId) -> Option<ChannelId> {
     let guild = self.ctx.get()?.cache.guild(guild)?;
-    let mut people = HashMap::<_, u32>::new();
-    for channel in guild.voice_states.values().filter_map(|v| v.channel_id) {
-      *people.entry(channel).or_default() += 1;
-    }
-    let (channel, _) = people.into_iter().max_by_key(|(_, count)| *count)?;
-    Some(channel)
+    guild.voice_states.get(&user)?.channel_id
   }
 
   fn channel_name(&self, guild: GuildId, channel: ChannelId) -> Option<String> {
@@ -61,35 +62,42 @@ impl App {
     Some(guild.channels.get(&channel)?.name.clone())
   }
 
-  fn server(&self, key: &str) -> Option<GuildId> {
-    self.links.lock().unwrap().get(key).copied()
+  fn new_session(&self, guild: GuildId, user: UserId) -> Result<String> {
+    let mut bytes = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let secret = format!("{:032x}", u128::from_ne_bytes(bytes));
+    let mut sessions = self.sessions.lock().unwrap();
+    sessions.retain(|_, (made, ..)| made.elapsed() < Duration::from_secs(60));
+    sessions.insert(secret.clone(), (Instant::now(), guild, user));
+    Ok(secret)
   }
 
-  fn link(&self, guild: GuildId) -> Result<String> {
-    let mut links = self.links.lock().unwrap();
-    let known = links.iter().find(|(_, server)| **server == guild);
-    let key = if let Some((key, _)) = known {
-      key.clone()
-    } else {
-      let mut bytes = [0; 16];
-      std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-      let key = format!("{:032x}", u128::from_ne_bytes(bytes));
-      links.insert(key.clone(), guild);
-      room::write(&self.state.join("links.json"), &*links)?;
-      key
-    };
-    Ok(format!("{}/#{key}", self.url))
+  fn take_session(&self, secret: &str) -> Option<(GuildId, UserId)> {
+    let (_, guild, user) = self.sessions.lock().unwrap().remove(secret)?;
+    Some((guild, user))
   }
 
-  async fn play(&self, ctx: &Context, command: &CommandInteraction) -> Result<()> {
-    let guild = command.guild_id.ok_or("used outside a server")?;
-    let button = CreateButton::new_link(self.link(guild)?).label("Open player");
-    let reply = CreateInteractionResponseMessage::new()
-      .content("Search and queue music here. This link is the same for everyone in the server.")
-      .components(vec![CreateActionRow::Buttons(vec![button])]);
-    let reply = CreateInteractionResponse::Message(reply);
-    Ok(command.create_response(&ctx.http, reply).await?)
+  /// Shows the current song beside the bot in the member list.
+  async fn follow(self: Arc<Self>, room: Arc<Room>) {
+    let mut changes = room.watch();
+    let mut shown = None;
+    while changes.changed().await.is_ok() {
+      let song = room.current();
+      if song != shown
+        && let Some(ctx) = self.ctx.get()
+      {
+        ctx.set_activity(song.as_deref().map(ActivityData::listening));
+        shown = song;
+      }
+    }
   }
+}
+
+fn verifying_key(hex: &str) -> Result<VerifyingKey> {
+  let bytes = (0..hex.len()).step_by(2);
+  let bytes = bytes.map(|i| u8::from_str_radix(&hex[i..i + 2], 16));
+  let bytes = bytes.collect::<std::result::Result<Vec<_>, _>>()?;
+  Ok(VerifyingKey::try_from(bytes.as_slice())?)
 }
 
 struct Handler(Arc<App>);
@@ -99,12 +107,28 @@ impl EventHandler for Handler {
   async fn ready(&self, ctx: Context, ready: Ready) {
     info!("signed in as {}", ready.user.name);
     let _ = self.0.ctx.set(ctx.clone());
-    let play = CreateCommand::new("play")
-      .description("Open the player")
-      .contexts(vec![InteractionContext::Guild])
-      .integration_types(vec![InstallationContext::Guild]);
-    if let Err(e) = Command::set_global_commands(&ctx.http, vec![play]).await {
-      error!("cannot register the command: {e}");
+    match ctx.http.get_current_application_info().await {
+      Ok(info) => match verifying_key(&info.verify_key) {
+        Ok(key) => drop(self.0.key.set(key)),
+        Err(e) => error!("cannot read the application's key: {e}"),
+      },
+      Err(e) => error!("cannot load the application: {e}"),
+    }
+    let command = |name| {
+      CreateCommand::new(name)
+        .description("Open the player")
+        .contexts(vec![InteractionContext::Guild])
+        .integration_types(vec![InstallationContext::Guild])
+    };
+    let commands = vec![
+      command("play"),
+      // Discord's app launcher uses this one. Answering it here avoids a message for every launch.
+      command("launch")
+        .kind(CommandType::PrimaryEntryPoint)
+        .handler(EntryPointHandlerType::AppHandler),
+    ];
+    if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
+      error!("cannot register the commands: {e}");
     }
   }
 
@@ -126,10 +150,16 @@ impl EventHandler for Handler {
   }
 
   async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-    if let Interaction::Command(command) = interaction
-      && let Err(e) = self.0.play(&ctx, &command).await
-    {
-      warn!("cannot give out a player link: {e}");
+    let Interaction::Command(command) = interaction else {
+      return;
+    };
+    // Serenity has no name for the response that opens the player.
+    let open = json!({"type": 12});
+    let reply = ctx
+      .http
+      .create_interaction_response(command.id, &command.token, &open, Vec::new());
+    if let Err(e) = reply.await {
+      warn!("cannot open the player: {e}");
     }
   }
 }
@@ -151,9 +181,9 @@ async fn main() -> Result<()> {
     voice: voice.clone(),
     ctx: OnceLock::new(),
     rooms: Mutex::default(),
-    links: Mutex::new(room::read(&state.join("links.json"))),
+    key: OnceLock::new(),
+    sessions: Mutex::default(),
     state,
-    url: setting("JUKEBOX_URL")?,
   });
   let listener = tokio::net::TcpListener::bind(setting("JUKEBOX_LISTEN")?).await?;
   let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;

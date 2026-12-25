@@ -64,8 +64,18 @@ function credits(song) {
 
 const badge = (song) => (song.explicit ? [el("span", { className: "badge", title: "Explicit" }, "E")] : []);
 
+function added({ by }) {
+  if (!by) return [];
+  const face = el("img", { className: "face", src: by.avatar, alt: "", title: `Added by ${by.name}` });
+  return [face];
+}
+
 function art(item, size) {
-  const src = item.art.replace(/=w\d+-h\d+/, `=w${size}-h${size}`);
+  // Discord only loads other sites through paths mapped in the developer portal.
+  const src = item.art
+    .replace(/=w\d+-h\d+/, `=w${size}-h${size}`)
+    .replace(/^https:\/\/([\w-]+)\.googleusercontent\.com/, "/art/$1")
+    .replace(/^https:\/\/i\.ytimg\.com/, "/ytimg");
   const image = el("img", { className: "art", src, alt: "", loading: "lazy" });
   // Google briefly refuses covers when many are requested at once.
   let tries = 0;
@@ -244,6 +254,7 @@ function render() {
   const current = view();
   const { kind, request, songs, tiles, heading } = current;
   $("big").hidden = kind !== "now";
+  $("back").hidden = at === 0;
   if (kind === "now") return renderBig();
   $("tabs").hidden = kind !== "search" || request.query.startsWith("https://");
   for (const tab of $("tabs").children) tab.setAttribute("aria-selected", tab.dataset.tab === request.tab);
@@ -297,6 +308,7 @@ new IntersectionObserver(
 ).observe($("end"));
 
 $("home").onclick = showNow;
+$("back").onclick = () => history.back();
 
 // Search box
 
@@ -367,7 +379,7 @@ function item(entry) {
   const name = el("b", { title: `Play ${entry.title} now` }, entry.title);
   const meta = el("div", { className: "meta" }, name, el("small", {}, ...badge(entry), ...credits(entry)));
   image.onclick = meta.onclick = play;
-  const node = el("li", { className: "item" }, grip, image, meta, el("time", {}, entry.length), icon("remove", "Remove", () => remove(entry)));
+  const node = el("li", { className: "item" }, grip, image, meta, ...added(entry), el("time", {}, entry.length), icon("remove", "Remove", () => remove(entry)));
   node.dataset.entry = entry.entry;
   grip.onpointerdown = (event) => startDrag(event, node, grip);
   return node;
@@ -430,15 +442,15 @@ function renderBig() {
     $("cover").replaceChildren();
     return renderLyrics();
   }
-  if ($("cover").song !== song.id) {
-    $("cover").song = song.id;
+  if ($("cover").song !== song.entry) {
+    $("cover").song = song.entry;
     const album = song.album ? [el("p", {}, albumLink(song))] : [];
-    $("cover").replaceChildren(art(song, 544), el("h1", {}, song.title, ...badge(song)), el("p", {}, ...credits(song)), ...album);
+    $("cover").replaceChildren(art(song, 544), el("h1", {}, song.title, ...badge(song)), el("p", {}, ...credits(song)), ...album, ...(song.by ? [el("p", { className: "by" }, ...added(song), `Added by ${song.by.name}`)] : []));
   }
   if (lyrics.id !== song.id) loadLyrics(song);
 }
 
-async function loadLyrics({ entry, picked, ...song }) {
+async function loadLyrics({ entry, picked, by, ...song }) {
   const mine = (lyrics = { id: song.id, lines: [], note: "Loading lyrics" });
   renderLyrics();
   try {
@@ -566,27 +578,33 @@ document.onkeydown = (event) => {
 
 // Connection
 
-// An installed player opens without its link, so the last one that worked is remembered.
-const key = location.hash.slice(1) || localStorage.link || "";
-// Opening a link in a tab that already shows the player only changes the hash.
-onhashchange = () => location.reload();
-
 let failures = 0;
-function connect() {
-  const url = new URL("ws", location.href.split(/[?#]/)[0]);
+function retry() {
+  if (++failures === 3) toast("Can't reach the player, still trying");
+  setTimeout(connect, Math.min(1000 * failures, 10000));
+}
+
+async function connect() {
+  let session;
+  try {
+    const reply = await fetch("session");
+    if (!reply.ok) throw new Error();
+    session = await reply.text();
+  } catch {
+    return retry();
+  }
+  const url = new URL("ws", location.href.split("?")[0]);
   url.protocol = url.protocol.replace("http", "ws");
-  url.searchParams.set("key", key);
+  url.searchParams.set("session", session);
   socket = new WebSocket(url);
   socket.onopen = () => {
     failures = 0;
-    localStorage.link = key;
     resume();
   };
   socket.onclose = () => {
     for (const { reject } of pending.values()) reject(new Error("The connection was lost"));
     pending.clear();
-    if (++failures === 3) toast("Can't reach the player. Run /play in Discord to open it again.");
-    setTimeout(connect, Math.min(1000 * failures, 10000));
+    retry();
   };
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
@@ -604,6 +622,11 @@ function connect() {
     markQueued();
   };
 }
+
+// Discord keeps its loading screen up until the page introduces itself.
+const [client_id] = location.hostname.split(".");
+const hello = { v: 1, encoding: "json", client_id, frame_id: new URLSearchParams(location.search).get("frame_id") };
+(window.parent.opener ?? window.parent).postMessage([0, hello], document.referrer || "*");
 
 render();
 connect();
