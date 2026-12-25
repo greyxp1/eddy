@@ -9,15 +9,13 @@ use crate::Result;
 const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const CHUNK: usize = 4 * 1024 * 1024;
 
-pub struct Track {
-  pub title: String,
+pub struct Audio {
   /// Volume that brings the track to the shared loudness target.
   pub gain: f32,
-  pub audio: Vec<u8>,
+  pub data: std::sync::Arc<[u8]>,
 }
 
 struct Source {
-  title: String,
   gain: f32,
   url: String,
   size: usize,
@@ -38,17 +36,16 @@ pub fn video_id(link: &str) -> Option<&str> {
 }
 
 /// Downloads the whole track, since Songbird treats a read error as the end of the song.
-pub async fn download(http: &Client, id: &str) -> Result<Track> {
+pub async fn download(http: &Client, id: &str) -> Result<Audio> {
   let mut tries = 0;
   loop {
     tries += 1;
     let source = resolve(http, id).await?;
     match fetch(http, &source).await {
-      Ok(audio) => {
-        return Ok(Track {
-          title: source.title,
+      Ok(data) => {
+        return Ok(Audio {
           gain: source.gain,
-          audio,
+          data: data.into(),
         });
       }
       // Some URLs are refused after the first chunk, which a newly resolved one fixes.
@@ -150,13 +147,12 @@ async fn resolve(http: &Client, id: &str) -> Result<Source> {
     .or_else(|| config["loudnessDb"].as_f64())
     .unwrap_or_default();
   Ok(Source {
-    title: string(&reply["videoDetails"]["title"]).into(),
     gain: 10f32.powf(-(loudness as f32 + 6.) / 20.).clamp(0.1, 1.42),
     url: string(&format["url"]).into(),
     size: string(&format["contentLength"]).parse()?,
   })
 }
 
-fn string(value: &Value) -> &str {
+pub fn string(value: &Value) -> &str {
   value.as_str().unwrap_or_default()
 }
