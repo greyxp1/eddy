@@ -1,4 +1,5 @@
 const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
 const icons = {
   next: "M3 6h12v2H3zm0 4h12v2H3zm0 4h7v2H3zm10-1 7 4-7 4z",
   add: "M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7z",
@@ -584,18 +585,10 @@ function retry() {
   setTimeout(connect, Math.min(1000 * failures, 10000));
 }
 
-async function connect() {
-  let session;
-  try {
-    const reply = await fetch("session");
-    if (!reply.ok) throw new Error();
-    session = await reply.text();
-  } catch {
-    return retry();
-  }
+function connect() {
   const url = new URL("ws", location.href.split("?")[0]);
   url.protocol = url.protocol.replace("http", "ws");
-  url.searchParams.set("session", session);
+  url.searchParams.set("instance", params.get("instance_id"));
   socket = new WebSocket(url);
   socket.onopen = () => {
     failures = 0;
@@ -625,7 +618,7 @@ async function connect() {
 
 // Discord keeps its loading screen up until the page introduces itself.
 const [client_id] = location.hostname.split(".");
-const hello = { v: 1, encoding: "json", client_id, frame_id: new URLSearchParams(location.search).get("frame_id") };
+const hello = { v: 1, encoding: "json", client_id, frame_id: params.get("frame_id") };
 (window.parent.opener ?? window.parent).postMessage([0, hello], document.referrer || "*");
 
 render();

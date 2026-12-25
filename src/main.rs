@@ -4,13 +4,10 @@ mod room;
 mod web;
 mod youtube;
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
-use ed25519_dalek::VerifyingKey;
 use room::Room;
 use serde_json::json;
 use serenity::all::{
@@ -24,18 +21,15 @@ use songbird::{SerenityInit, Songbird};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
-type Result<T> = std::result::Result<T, Error>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct App {
   http: reqwest::Client,
   voice: Arc<Songbird>,
   ctx: OnceLock<Context>,
   rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
-  /// Checks what Discord says about who opened a player.
-  key: OnceLock<VerifyingKey>,
-  /// People about to connect, by the secret their player was given.
-  sessions: Mutex<HashMap<String, (Instant, GuildId, UserId)>>,
+  /// People whose open player has been matched to them.
+  viewers: Mutex<HashSet<UserId>>,
   state: PathBuf,
 }
 
@@ -63,21 +57,6 @@ impl App {
     Some(guild.channels.get(&channel)?.name.clone())
   }
 
-  fn new_session(&self, guild: GuildId, user: UserId) -> Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let secret = format!("{:032x}", u128::from_ne_bytes(bytes));
-    let mut sessions = self.sessions.lock().unwrap();
-    sessions.retain(|_, (made, ..)| made.elapsed() < Duration::from_secs(60));
-    sessions.insert(secret.clone(), (Instant::now(), guild, user));
-    Ok(secret)
-  }
-
-  fn take_session(&self, secret: &str) -> Option<(GuildId, UserId)> {
-    let (_, guild, user) = self.sessions.lock().unwrap().remove(secret)?;
-    Some((guild, user))
-  }
-
   /// Shows the current song beside the bot in the member list.
   async fn follow(self: Arc<Self>, room: Arc<Room>) {
     let mut changes = room.watch();
@@ -94,13 +73,6 @@ impl App {
   }
 }
 
-fn verifying_key(hex: &str) -> Result<VerifyingKey> {
-  let bytes = (0..hex.len()).step_by(2);
-  let bytes = bytes.map(|i| u8::from_str_radix(&hex[i..i + 2], 16));
-  let bytes = bytes.collect::<std::result::Result<Vec<_>, _>>()?;
-  Ok(VerifyingKey::try_from(bytes.as_slice())?)
-}
-
 struct Handler(Arc<App>);
 
 #[async_trait]
@@ -108,13 +80,6 @@ impl EventHandler for Handler {
   async fn ready(&self, ctx: Context, ready: Ready) {
     info!("signed in as {}", ready.user.name);
     let _ = self.0.ctx.set(ctx.clone());
-    match ctx.http.get_current_application_info().await {
-      Ok(info) => match verifying_key(&info.verify_key) {
-        Ok(key) => drop(self.0.key.set(key)),
-        Err(e) => error!("cannot read the application's key: {e}"),
-      },
-      Err(e) => error!("cannot load the application: {e}"),
-    }
     let command = |name, description| {
       CreateCommand::new(name)
         .description(description)
@@ -194,8 +159,7 @@ async fn main() -> Result<()> {
     voice: voice.clone(),
     ctx: OnceLock::new(),
     rooms: Mutex::default(),
-    key: OnceLock::new(),
-    sessions: Mutex::default(),
+    viewers: Mutex::default(),
     state,
   });
   let listener = tokio::net::TcpListener::bind(setting("JUKEBOX_LISTEN")?).await?;
