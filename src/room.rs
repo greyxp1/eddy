@@ -1,10 +1,11 @@
 //! One server's queue, playback and autoplay.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serenity::all::{ChannelId, GuildId};
@@ -125,6 +126,17 @@ impl EventHandler for Connection {
   }
 }
 
+pub fn read<T: DeserializeOwned + Default>(file: &Path) -> T {
+  let bytes = std::fs::read(file).unwrap_or_default();
+  serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn write(file: &Path, value: &impl Serialize) -> Result<()> {
+  let temp = file.with_extension("tmp");
+  std::fs::write(&temp, serde_json::to_vec(value)?)?;
+  Ok(std::fs::rename(&temp, file)?)
+}
+
 impl State {
   fn entry(&mut self, song: Song, picked: bool) -> Entry {
     self.entries += 1;
@@ -193,10 +205,7 @@ impl Room {
     http: reqwest::Client,
     file: PathBuf,
   ) -> Arc<Self> {
-    let saved: Saved = std::fs::read(&file)
-      .ok()
-      .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-      .unwrap_or_default();
+    let saved: Saved = read(&file);
     let entries = saved.history.iter().chain(&saved.queue);
     let entries = entries.map(|e| e.entry).max().unwrap_or_default();
     let room = Arc::new(Self {
@@ -230,9 +239,7 @@ impl Room {
   }
 
   fn save(&self, state: &State) {
-    let bytes = serde_json::to_vec(&state.saved).unwrap_or_default();
-    let temp = self.file.with_extension("tmp");
-    if let Err(e) = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &self.file)) {
+    if let Err(e) = write(&self.file, &state.saved) {
       error!("cannot save the queue: {e}");
     }
   }
@@ -264,12 +271,7 @@ impl Room {
     })
   }
 
-  pub fn current(&self) -> Option<(Song, bool)> {
-    let state = self.state();
-    Some((state.current.as_ref()?.song.clone(), state.paused))
-  }
-
-  pub fn channel(&self) -> Option<ChannelId> {
+  fn channel(&self) -> Option<ChannelId> {
     self.state().channel
   }
 

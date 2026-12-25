@@ -20,11 +20,9 @@ use crate::music::{self, Page, Song};
 use crate::room::Room;
 use crate::{App, Result, youtube};
 
-/// A player's credentials: a Discord activity instance or a private browser link.
 #[derive(Deserialize)]
 struct Access {
-  instance: Option<String>,
-  key: Option<String>,
+  key: String,
 }
 
 #[derive(Deserialize)]
@@ -100,10 +98,10 @@ async fn socket(
   Query(access): Query<Access>,
   upgrade: WebSocketUpgrade,
 ) -> Response {
-  match authorize(&app, access).await {
-    Ok((guild, users)) => upgrade
+  match authorize(&app, &access.key).await {
+    Ok((guild, user)) => upgrade
       .max_message_size(1024 * 1024)
-      .on_upgrade(move |socket| run(app, guild, users, socket)),
+      .on_upgrade(move |socket| run(app, guild, user, socket)),
     Err(e) => {
       warn!("refused a player: {e}");
       StatusCode::FORBIDDEN.into_response()
@@ -111,48 +109,20 @@ async fn socket(
   }
 }
 
-async fn authorize(app: &App, access: Access) -> Result<(GuildId, Vec<UserId>)> {
-  if let Some(key) = access.key {
-    let (guild, user) = app.link(&key).ok_or("expired link")?;
-    return Ok((guild, vec![user]));
-  }
-  let instance = access.instance.ok_or("no credentials")?;
-  if !instance
-    .bytes()
-    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-  {
-    return Err("malformed instance".into());
-  }
-  // The page cannot be trusted to name its server, so Discord confirms the instance.
+async fn authorize(app: &App, key: &str) -> Result<(GuildId, UserId)> {
+  let (guild, user) = app.person(key).ok_or("unknown link")?;
+  // Links are permanent, so they must stop working for people who leave the server.
   let ctx = app.ctx.get().ok_or("still starting")?;
-  let application = ctx.http.application_id().ok_or("still starting")?;
-  let reply: Value = app
-    .http
-    .get(format!(
-      "https://discord.com/api/v10/applications/{application}/activity-instances/{instance}"
-    ))
-    .header("Authorization", ctx.http.token())
-    .header("User-Agent", "DiscordBot (jukebox, 0.1)")
-    .send()
-    .await?
-    .error_for_status()?
-    .json()
-    .await?;
-  let guild = reply["location"]["guild_id"]
-    .as_str()
-    .ok_or("not in a server")?
-    .parse()?;
-  let users = reply["users"].as_array().into_iter().flatten();
-  let users = users.filter_map(|u| u.as_str()?.parse().ok()).collect();
-  Ok((guild, users))
+  ctx.http.get_member(guild, user).await?;
+  Ok((guild, user))
 }
 
-async fn run(app: Arc<App>, guild: GuildId, users: Vec<UserId>, mut socket: WebSocket) {
+async fn run(app: Arc<App>, guild: GuildId, user: UserId, mut socket: WebSocket) {
   let room = app.room(guild);
   let mut changes = room.watch();
   changes.mark_changed();
   let (replies, mut inbox) = mpsc::channel::<Value>(16);
-  // Discord's proxy closes quiet sockets.
+  // Keeps proxies from closing a quiet socket and notices closed tabs.
   let mut ping = tokio::time::interval(Duration::from_secs(20));
   loop {
     let sent = tokio::select! {
@@ -160,9 +130,9 @@ async fn run(app: Arc<App>, guild: GuildId, users: Vec<UserId>, mut socket: WebS
         let Some(Ok(message)) = message else { return };
         let Message::Text(text) = message else { continue };
         let Ok(request) = serde_json::from_str::<Request>(&text) else { continue };
-        let (app, room, users, replies) = (app.clone(), room.clone(), users.clone(), replies.clone());
+        let (app, room, replies) = (app.clone(), room.clone(), replies.clone());
         tokio::spawn(async move {
-          let reply = match handle(&app, &room, &users, request).await {
+          let reply = match handle(&app, &room, user, request).await {
             Ok(Some(reply)) => reply,
             Ok(None) => return,
             Err(e) => json!({"type": "error", "message": e.to_string()}),
@@ -184,14 +154,10 @@ async fn run(app: Arc<App>, guild: GuildId, users: Vec<UserId>, mut socket: WebS
 async fn handle(
   app: &App,
   room: &Arc<Room>,
-  users: &[UserId],
+  user: UserId,
   request: Request,
 ) -> Result<Option<Value>> {
-  let channel = || {
-    users
-      .iter()
-      .find_map(|user| app.voice_channel(room.guild, *user))
-  };
+  let channel = || app.voice_channel(room.guild, user);
   let results = |id: u64, page: Page| Ok(Some(json!({"type": "results", "id": id, "page": page})));
   match request {
     Request::Search {
@@ -241,7 +207,7 @@ async fn handle(
 }
 
 /// Reads a pasted song or playlist link.
-pub async fn link(http: &reqwest::Client, query: &str) -> Result<Option<Vec<Song>>> {
+async fn link(http: &reqwest::Client, query: &str) -> Result<Option<Vec<Song>>> {
   if !query.starts_with("https://") {
     return Ok(None);
   }
