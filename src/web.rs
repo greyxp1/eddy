@@ -14,14 +14,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use serenity::all::GuildId;
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use crate::music::{self, Page, Song};
 use crate::room::Room;
 use crate::{App, Result, youtube};
 
+/// A player's credentials: the server's link, or a player opened inside Discord.
 #[derive(Deserialize)]
 struct Access {
-  key: String,
+  key: Option<String>,
+  instance: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,12 +97,45 @@ async fn socket(
   Query(access): Query<Access>,
   upgrade: WebSocketUpgrade,
 ) -> Response {
-  let Some(guild) = app.server(&access.key) else {
-    return StatusCode::FORBIDDEN.into_response();
-  };
-  upgrade
-    .max_message_size(1024 * 1024)
-    .on_upgrade(move |socket| run(app, guild, socket))
+  match authorize(&app, access).await {
+    Ok(guild) => upgrade
+      .max_message_size(1024 * 1024)
+      .on_upgrade(move |socket| run(app, guild, socket)),
+    Err(e) => {
+      warn!("refused a player: {e}");
+      StatusCode::FORBIDDEN.into_response()
+    }
+  }
+}
+
+async fn authorize(app: &App, access: Access) -> Result<GuildId> {
+  if let Some(key) = access.key {
+    return app.server(&key).ok_or("unknown link".into());
+  }
+  let instance = access.instance.ok_or("no credentials")?;
+  if !instance
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+  {
+    return Err("malformed instance".into());
+  }
+  // The page cannot be trusted to name its server, so Discord confirms the instance.
+  let ctx = app.ctx.get().ok_or("still starting")?;
+  let application = ctx.http.application_id().ok_or("still starting")?;
+  let reply: Value = app
+    .http
+    .get(format!(
+      "https://discord.com/api/v10/applications/{application}/activity-instances/{instance}"
+    ))
+    .header("Authorization", ctx.http.token())
+    .header("User-Agent", "DiscordBot (jukebox, 0.1)")
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+  let guild = reply["location"]["guild_id"].as_str();
+  Ok(guild.ok_or("not in a server")?.parse()?)
 }
 
 async fn run(app: Arc<App>, guild: GuildId, mut socket: WebSocket) {

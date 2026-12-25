@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use room::Room;
+use serde_json::json;
 use serenity::all::{
   ChannelId, Command, CommandInteraction, Context, CreateActionRow, CreateButton, CreateCommand,
   CreateInteractionResponse, CreateInteractionResponseMessage, EventHandler, GatewayIntents,
@@ -77,10 +78,13 @@ impl App {
 
   async fn play(&self, ctx: &Context, command: &CommandInteraction) -> Result<()> {
     let guild = command.guild_id.ok_or("used outside a server")?;
-    let button = CreateButton::new_link(self.link(guild)?).label("Open player");
+    let buttons = vec![
+      CreateButton::new("open").label("Open in Discord"),
+      CreateButton::new_link(self.link(guild)?).label("Open in browser"),
+    ];
     let reply = CreateInteractionResponseMessage::new()
-      .content("Search and queue music here. This link is the same for everyone in the server.")
-      .components(vec![CreateActionRow::Buttons(vec![button])]);
+      .content("Search and queue music here. Both open the same player.")
+      .components(vec![CreateActionRow::Buttons(buttons)]);
     let reply = CreateInteractionResponse::Message(reply);
     Ok(command.create_response(&ctx.http, reply).await?)
   }
@@ -97,7 +101,8 @@ impl EventHandler for Handler {
       .description("Open the player")
       .contexts(vec![InteractionContext::Guild])
       .integration_types(vec![InstallationContext::Guild]);
-    if let Err(e) = Command::set_global_commands(&ctx.http, vec![play]).await {
+    // Replacing the whole list fails, since Discord manages its own command for the player.
+    if let Err(e) = Command::create_global_command(&ctx.http, play).await {
       error!("cannot register the command: {e}");
     }
   }
@@ -120,10 +125,21 @@ impl EventHandler for Handler {
   }
 
   async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-    if let Interaction::Command(command) = interaction
-      && let Err(e) = self.0.play(&ctx, &command).await
-    {
-      warn!("cannot give out a player link: {e}");
+    let result = match interaction {
+      Interaction::Command(command) => self.0.play(&ctx, &command).await,
+      Interaction::Component(button) => {
+        // Serenity has no name for the response that launches the player inside Discord.
+        let launch = json!({"type": 12});
+        let http = &ctx.http;
+        http
+          .create_interaction_response(button.id, &button.token, &launch, Vec::new())
+          .await
+          .map_err(Into::into)
+      }
+      _ => return,
+    };
+    if let Err(e) = result {
+      warn!("cannot open the player: {e}");
     }
   }
 }

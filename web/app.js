@@ -1,4 +1,6 @@
 const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const inDiscord = params.has("frame_id");
 const icons = {
   next: "M3 6h12v2H3zm0 4h12v2H3zm0 4h7v2H3zm10-1 7 4-7 4z",
   add: "M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7z",
@@ -35,7 +37,13 @@ function icon(name, label, action) {
 }
 
 function art(item, size) {
-  const url = item.art.replace(/=w\d+-h\d+/, `=w${size}-h${size}`);
+  let url = item.art.replace(/=w\d+-h\d+/, `=w${size}-h${size}`);
+  // Discord only loads other sites through paths mapped in the developer portal.
+  if (inDiscord) {
+    url = url
+      .replace(/^https:\/\/([\w-]+)\.googleusercontent\.com/, "/art/$1")
+      .replace(/^https:\/\/i\.ytimg\.com/, "/ytimg");
+  }
   return el("img", { className: item.video ? "art wide" : "art", src: url, alt: "", loading: "lazy" });
 }
 
@@ -346,14 +354,15 @@ let failures = 0;
 function connect() {
   const url = new URL("ws", location.href.split(/[?#]/)[0]);
   url.protocol = url.protocol.replace("http", "ws");
-  url.searchParams.set("key", location.hash.slice(1));
+  if (inDiscord) url.searchParams.set("instance", params.get("instance_id"));
+  else url.searchParams.set("key", location.hash.slice(1));
   socket = new WebSocket(url);
   socket.onopen = () => {
     failures = 0;
     if (loading) search(view.query);
   };
   socket.onclose = () => {
-    if (++failures === 3) toast("Can't reach the player. Run /play in Discord to check your link.");
+    if (++failures === 3) toast("Can't reach the player. Run /play in Discord to open it again.");
     setTimeout(connect, Math.min(1000 * failures, 10000));
   };
   socket.onmessage = ({ data }) => {
@@ -382,5 +391,11 @@ function connect() {
   };
 }
 
+if (inDiscord) {
+  // Discord keeps its loading screen up until the page introduces itself.
+  const [client_id] = location.hostname.split(".");
+  const hello = { v: 1, encoding: "json", client_id, frame_id: params.get("frame_id") };
+  (window.parent.opener ?? window.parent).postMessage([0, hello], document.referrer || "*");
+}
 renderResults();
 connect();
