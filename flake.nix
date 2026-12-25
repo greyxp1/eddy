@@ -1,5 +1,5 @@
 {
-  description = "A Discord music bot with its player in a message";
+  description = "A private Discord music bot with a searchable player";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -43,6 +43,15 @@
           type = lib.types.path;
           description = "File holding the Discord bot token.";
         };
+        url = lib.mkOption {
+          type = lib.types.str;
+          example = "https://example.com/jukebox";
+          description = "Public address that a reverse proxy serves the player from.";
+        };
+        listenAddress = lib.mkOption {
+          type = lib.types.str;
+          default = "127.0.0.1:8098";
+        };
       };
 
       config = lib.mkIf cfg.enable {
@@ -58,6 +67,8 @@
           wants = ["network-online.target"];
           after = ["network-online.target"];
           environment = {
+            JUKEBOX_LISTEN = cfg.listenAddress;
+            JUKEBOX_URL = cfg.url;
             JUKEBOX_TOKEN_FILE = "%d/token";
             JUKEBOX_STATE = "%S/jukebox";
           };

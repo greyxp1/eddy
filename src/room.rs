@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use serenity::all::{ChannelId, GuildId};
 use serenity::async_trait;
 use songbird::events::context_data::DisconnectReason;
@@ -25,10 +26,10 @@ const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Entry {
-  pub entry: u64,
+struct Entry {
+  entry: u64,
   #[serde(flatten)]
-  pub song: Song,
+  song: Song,
   /// Chosen by a person rather than autoplay.
   picked: bool,
 }
@@ -60,17 +61,6 @@ struct State {
   entries: u64,
   failures: u32,
   error: Option<String>,
-}
-
-/// What the player shows.
-pub struct View {
-  pub current: Option<Entry>,
-  pub queue: Vec<Entry>,
-  pub upcoming: Vec<Entry>,
-  pub paused: bool,
-  /// Time left in the current song while it plays.
-  pub left: Option<Duration>,
-  pub error: Option<String>,
 }
 
 pub struct Room {
@@ -236,7 +226,7 @@ impl Room {
     self.changes.subscribe()
   }
 
-  pub fn changed(&self) {
+  fn changed(&self) {
     self.changes.send_replace(());
   }
 
@@ -246,39 +236,30 @@ impl Room {
     }
   }
 
-  pub fn view(&self) -> View {
-    let state = self.state();
-    let length = state.current.as_ref().map(|e| e.song.seconds());
-    let length = Duration::from_secs(length.unwrap_or_default());
-    View {
-      current: state.current.clone(),
-      queue: state.saved.queue.clone(),
-      upcoming: state.upcoming.clone(),
-      paused: state.paused || state.alone,
-      left: state.since.map(|_| length.saturating_sub(state.position())),
-      error: state.error.clone(),
-    }
-  }
-
-  /// Whether the song is playing or was queued by someone.
-  pub fn has(&self, id: &str) -> bool {
-    let state = self.state();
-    let mut entries = state.saved.queue.iter().chain(&state.current);
-    entries.any(|e| e.song.id == id)
-  }
-
-  pub fn find(&self, entry: u64) -> Option<Entry> {
-    let state = self.state();
-    let mut entries = state.saved.queue.iter().chain(&state.upcoming);
-    entries.find(|e| e.entry == entry).cloned()
-  }
-
-  pub fn recent(&self) -> Vec<Song> {
+  pub fn snapshot(&self) -> Value {
     let state = self.state();
     let mut seen = HashSet::new();
-    let history = state.saved.history.iter().rev();
-    let history = history.filter(|e| seen.insert(&e.song.id));
-    history.map(|e| e.song.clone()).take(50).collect()
+    let recent: Vec<_> = state
+      .saved
+      .history
+      .iter()
+      .rev()
+      .filter(|e| seen.insert(&e.song.id))
+      .take(50)
+      .collect();
+    json!({
+      "type": "state",
+      "current": state.current,
+      "queue": state.saved.queue,
+      "upcoming": state.upcoming,
+      "recent": recent,
+      "position": state.position().as_secs_f64(),
+      "running": state.since.is_some(),
+      "paused": state.paused,
+      "loading": state.current.is_some() && state.handle.is_none(),
+      "connected": state.channel.is_some(),
+      "error": state.error,
+    })
   }
 
   fn channel(&self) -> Option<ChannelId> {
@@ -420,11 +401,11 @@ impl Room {
   }
 
   /// Restarts the song, or returns to the one before it near the start.
-  pub fn previous(self: &Arc<Self>) {
+  pub fn previous(self: &Arc<Self>) -> Result<()> {
     {
       let mut state = self.state();
       if state.channel.is_none() {
-        return;
+        return Ok(());
       }
       if state.position() < Duration::from_secs(4)
         && let Some(last) = state.saved.history.pop_back()
@@ -435,20 +416,26 @@ impl Room {
         state.saved.queue.insert(0, last);
       } else {
         drop(state);
-        return self.restart();
+        return self.seek(0.);
       }
     }
     self.advance(None);
+    Ok(())
   }
 
-  fn restart(&self) {
-    let mut state = self.state();
-    let Some(handle) = &state.handle else { return };
-    let _ = handle.seek(Duration::ZERO);
-    state.offset = Duration::ZERO;
-    state.since = state.since.map(|_| Instant::now());
-    drop(state);
+  pub fn seek(&self, seconds: f64) -> Result<()> {
+    {
+      let mut state = self.state();
+      let position = Duration::try_from_secs_f64(seconds)?;
+      let Some(handle) = &state.handle else {
+        return Ok(());
+      };
+      let _ = handle.seek(position);
+      state.offset = position;
+      state.since = state.since.map(|_| Instant::now());
+    }
     self.changed();
+    Ok(())
   }
 
   pub fn remove(self: &Arc<Self>, entry: u64) {
@@ -466,8 +453,8 @@ impl Room {
     self.refill(false);
   }
 
-  /// Moves a song to the front or end of the queue, which autoplay songs then join.
-  pub fn reorder(self: &Arc<Self>, entry: u64, first: bool) {
+  /// Moves a song before another one in the queue, or to its end. Autoplay songs join the queue.
+  pub fn reorder(self: &Arc<Self>, entry: u64, before: Option<u64>) {
     {
       let mut state = self.state();
       let state = &mut *state;
@@ -480,7 +467,9 @@ impl Room {
       let Some(mut moved) = moved else { return };
       moved.picked = true;
       let queue = &mut state.saved.queue;
-      let at = if first { 0 } else { queue.len() };
+      let at = before
+        .and_then(|id| queue.iter().position(|e| e.entry == id))
+        .unwrap_or(queue.len());
       queue.insert(at, moved);
       self.save(state);
     }
@@ -490,7 +479,10 @@ impl Room {
 
   /// Skips straight to a queued or upcoming song.
   pub fn jump(self: &Arc<Self>, entry: u64) {
-    self.reorder(entry, true);
+    let first = self.state().saved.queue.first().map(|e| e.entry);
+    if first != Some(entry) {
+      self.reorder(entry, first);
+    }
     if self
       .state()
       .saved

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#030303">
+    <title>Jukebox</title>
+    <link rel="icon" href="icon.svg">
+    <link rel="manifest" href="manifest.json">
+    <link rel="stylesheet" href="style.css">
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <form id="search" role="search">
+        <svg viewBox="0 0 24 24"><path d="m20.9 19.5-5.4-5.4a7 7 0 1 0-1.4 1.4l5.4 5.4zM4.5 10a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0"/></svg>
+        <input id="query" type="search" placeholder="Search songs, artists or albums" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
+        <ul id="suggestions" hidden></ul>
+      </form>
+      <button id="more" class="icon" popovertarget="menu" aria-label="Options"><svg viewBox="0 0 24 24"><path d="M12 16.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3m0-6a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3m0-6a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3"/></svg></button>
+      <div id="menu" popover>
+        <button id="reconnect">Reconnect audio</button>
+        <button id="stop">Stop and leave</button>
+      </div>
+    </header>
+    <main id="main">
+      <nav id="tabs" role="tablist" hidden>
+        <button role="tab" data-tab="songs">Songs</button>
+        <button role="tab" data-tab="videos">Videos</button>
+        <button role="tab" data-tab="albums">Albums</button>
+      </nav>
+      <div id="heading"></div>
+      <div id="results"></div>
+      <div id="end"></div>
+    </main>
+    <aside id="queue" aria-label="Up next">
+      <section><h2>Up next</h2><ol id="picked"></ol></section>
+      <section><h2>Autoplay</h2><ol id="upcoming"></ol></section>
+    </aside>
+    <footer>
+      <input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="Position" disabled>
+      <div id="controls">
+        <button id="previous" class="icon" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg></button>
+        <button id="toggle" class="icon" aria-label="Play"><svg viewBox="0 0 24 24"><path id="play" d="M7 4v16l13-8z"/><path id="pause" d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg></button>
+        <button id="skip" class="icon" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg></button>
+        <span id="time"></span>
+      </div>
+      <div id="now"></div>
+      <button id="showqueue" class="icon" aria-label="Up next"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-8h4v2h-2v8.5a2.5 2.5 0 1 1-2-2.45z"/></svg></button>
+    </footer>
+    <div id="toast" role="status"></div>
+  </body>
+</html>
