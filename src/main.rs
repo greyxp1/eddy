@@ -14,9 +14,10 @@ use ed25519_dalek::VerifyingKey;
 use room::Room;
 use serde_json::json;
 use serenity::all::{
-  ActivityData, ChannelId, Command, CommandType, Context, CreateCommand, EntryPointHandlerType,
-  EventHandler, GatewayIntents, GuildId, InstallationContext, Interaction, InteractionContext,
-  Ready, UserId, VoiceState,
+  ActivityData, ChannelId, Command, CommandType, Context, CreateButton, CreateCommand,
+  CreateInteractionResponse, CreateInteractionResponseMessage, EntryPointHandlerType, EventHandler,
+  GatewayIntents, GuildId, InstallationContext, Interaction, InteractionContext, Ready, UserId,
+  VoiceState,
 };
 use serenity::async_trait;
 use songbird::{SerenityInit, Songbird};
@@ -114,16 +115,17 @@ impl EventHandler for Handler {
       },
       Err(e) => error!("cannot load the application: {e}"),
     }
-    let command = |name| {
+    let command = |name, description| {
       CreateCommand::new(name)
-        .description("Open the player")
+        .description(description)
         .contexts(vec![InteractionContext::Guild])
         .integration_types(vec![InstallationContext::Guild])
     };
     let commands = vec![
-      command("play"),
+      command("play", "Open the player"),
+      command("button", "Post a button that opens the player"),
       // Discord's app launcher uses this one. Answering it here avoids a message for every launch.
-      command("launch")
+      command("launch", "Open the player")
         .kind(CommandType::PrimaryEntryPoint)
         .handler(EntryPointHandlerType::AppHandler),
     ];
@@ -150,14 +152,25 @@ impl EventHandler for Handler {
   }
 
   async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-    let Interaction::Command(command) = interaction else {
-      return;
+    let (id, token) = match &interaction {
+      Interaction::Command(command) if command.data.name == "button" => {
+        let button = CreateButton::new("open").label("Open player");
+        let message = CreateInteractionResponseMessage::new().button(button);
+        let reply = CreateInteractionResponse::Message(message);
+        if let Err(e) = command.create_response(&ctx.http, reply).await {
+          warn!("cannot post the button: {e}");
+        }
+        return;
+      }
+      Interaction::Command(command) => (command.id, &command.token),
+      Interaction::Component(button) => (button.id, &button.token),
+      _ => return,
     };
     // Serenity has no name for the response that opens the player.
     let open = json!({"type": 12});
     let reply = ctx
       .http
-      .create_interaction_response(command.id, &command.token, &open, Vec::new());
+      .create_interaction_response(id, token, &open, Vec::new());
     if let Err(e) = reply.await {
       warn!("cannot open the player: {e}");
     }
