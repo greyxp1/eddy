@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::youtube::string;
+use crate::youtube::{string, video_id};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Song {
@@ -35,15 +35,15 @@ impl Song {
   }
 }
 
-#[derive(Serialize)]
+#[derive(Clone)]
 pub struct Album {
-  id: String,
-  title: String,
-  subtitle: String,
-  art: String,
+  pub id: String,
+  pub title: String,
+  pub subtitle: String,
+  pub art: String,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default)]
 pub struct Page {
   pub songs: Vec<Song>,
   pub albums: Vec<Album>,
@@ -97,18 +97,6 @@ pub async fn search(http: &Client, query: &str, tab: &str, next: Option<&str>) -
   Ok(page)
 }
 
-pub async fn suggest(http: &Client, query: &str) -> Result<Vec<String>> {
-  let reply = api(
-    http,
-    "music/get_search_suggestions",
-    json!({"input": query}),
-  )
-  .await?;
-  let mut rows = Vec::new();
-  collect(&reply, "searchSuggestionRenderer", &mut rows);
-  Ok(rows.iter().map(|r| text(&r["suggestion"])).collect())
-}
-
 /// Songs related to this one, starting with the song itself.
 pub async fn radio(http: &Client, id: &str) -> Result<Vec<Song>> {
   let body = json!({"videoId": id, "playlistId": format!("RDAMVM{id}"), "isAudioOnly": true});
@@ -145,6 +133,21 @@ pub async fn playlist(http: &Client, id: &str) -> Result<Vec<Song>> {
   let mut rows = Vec::new();
   collect(&reply, "musicResponsiveListItemRenderer", &mut rows);
   Ok(rows.into_iter().filter_map(song).collect())
+}
+
+/// Reads a pasted song or playlist link.
+pub async fn link(http: &Client, query: &str) -> Result<Option<Vec<Song>>> {
+  if !query.starts_with("https://") {
+    return Ok(None);
+  }
+  if let Some(id) = video_id(query) {
+    return Ok(Some(vec![lookup(http, id).await?]));
+  }
+  let Some((_, list)) = query.split_once("list=") else {
+    return Err("That link isn't a YouTube song or playlist".into());
+  };
+  let list = list.split('&').next().unwrap_or_default();
+  Ok(Some(playlist(http, list).await?))
 }
 
 pub async fn album_songs(http: &Client, id: &str) -> Result<Vec<Song>> {
