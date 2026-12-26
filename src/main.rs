@@ -4,10 +4,12 @@ mod room;
 mod web;
 mod youtube;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use lyrics::Line;
+use music::Song;
 use room::{Person, Room};
 use serde_json::json;
 use serenity::all::{
@@ -18,10 +20,14 @@ use serenity::all::{
 };
 use serenity::async_trait;
 use songbird::{SerenityInit, Songbird};
+use tokio::sync::OnceCell;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Lyrics that may still be loading.
+type Sheet = Arc<OnceCell<Vec<Line>>>;
 
 pub struct App {
   http: reqwest::Client,
@@ -30,6 +36,8 @@ pub struct App {
   rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
   /// People whose open player has been matched to them.
   viewers: Mutex<Vec<UserId>>,
+  /// The lyrics of recent songs, which every open player asks for.
+  lyrics: Mutex<VecDeque<(String, Sheet)>>,
   state: PathBuf,
 }
 
@@ -55,6 +63,33 @@ impl App {
   fn channel_name(&self, guild: GuildId, channel: ChannelId) -> Option<String> {
     let guild = self.ctx.get()?.cache.guild(guild)?;
     Some(guild.channels.get(&channel)?.name.clone())
+  }
+
+  async fn lyrics(&self, song: &Song) -> Vec<Line> {
+    let found = {
+      let mut recent = self.lyrics.lock().unwrap();
+      match recent.iter().find(|(id, _)| *id == song.id) {
+        Some((_, found)) => found.clone(),
+        None => {
+          let found = Arc::new(OnceCell::new());
+          recent.push_back((song.id.clone(), found.clone()));
+          if recent.len() > 100 {
+            recent.pop_front();
+          }
+          found
+        }
+      }
+    };
+    // Finding none may only mean that the sources could not be reached.
+    let load = async || {
+      let lines = lyrics::lyrics(&self.http, song).await;
+      if lines.is_empty() { Err(()) } else { Ok(lines) }
+    };
+    found
+      .get_or_try_init(load)
+      .await
+      .cloned()
+      .unwrap_or_default()
   }
 
   /// Forgets one of the pages someone has open.
@@ -187,6 +222,7 @@ async fn main() -> Result<()> {
     ctx: OnceLock::new(),
     rooms: Mutex::default(),
     viewers: Mutex::default(),
+    lyrics: Mutex::default(),
     state,
   });
   let listener = tokio::net::TcpListener::bind(setting("EDDY_LISTEN")?).await?;

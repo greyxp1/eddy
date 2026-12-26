@@ -13,7 +13,7 @@ use serenity::async_trait;
 use serenity::futures::future::join_all;
 use songbird::events::context_data::DisconnectReason;
 use songbird::input::Input;
-use songbird::tracks::{Track, TrackHandle};
+use songbird::tracks::{ReadyState, Track, TrackHandle};
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird, TrackEvent};
 use tokio::sync::{OnceCell, broadcast, watch};
 use tracing::{error, info, warn};
@@ -899,6 +899,40 @@ impl Room {
     }
     self.changed();
     self.preload();
+    self.keep_time(generation).await;
+  }
+
+  /// Follows the audio that was really sent, which starts late and can stall, so that the lyrics
+  /// stay in step with it.
+  async fn keep_time(&self, generation: u64) {
+    loop {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+      let (handle, since) = {
+        let state = self.state();
+        match &state.handle {
+          Some(handle) if state.generation == generation => (handle.clone(), state.since),
+          _ => return,
+        }
+      };
+      let Ok(info) = handle.get_info().await else {
+        return;
+      };
+      let mut state = self.state();
+      // Someone may have paused or moved it meanwhile.
+      if state.generation != generation
+        || state.since != since
+        || since.is_none()
+        || info.ready != ReadyState::Playable
+      {
+        continue;
+      }
+      if state.position().abs_diff(info.position) > Duration::from_millis(40) {
+        state.offset = info.position;
+        state.since = Some(Instant::now());
+        drop(state);
+        self.changed();
+      }
+    }
   }
 
   fn preload(self: &Arc<Self>) {

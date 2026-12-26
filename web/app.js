@@ -805,7 +805,22 @@ async function loadLyrics({ entry, picked, by, ...song }) {
   }
   mine.loading = false;
   if (mine === lyrics) renderLyrics();
+  // Has the next song's lyrics ready when it starts.
+  const next = state.queue[0] ?? state.upcoming[0];
+  if (next) call("lyrics", { song: next }).catch(() => {});
   if (mine === lyrics && lyrics.timed && $("lyrics").offsetParent) hint("tapped", "Tap a line to play from there");
+}
+
+/** Keeps the syllables of a word on one line. Languages without spaces may break anywhere. */
+function spelled(words) {
+  const whole = [];
+  let open = false;
+  for (const [, , text] of words) {
+    if (!open) whole.push(el("span", { className: "whole" }));
+    whole.at(-1).append(el("span", { className: "word" }, text));
+    open = !/\s$|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(text);
+  }
+  return whole;
 }
 
 function renderLyrics() {
@@ -813,8 +828,7 @@ function renderLyrics() {
   browsed = 0;
   const timed = (lyrics.timed = lyrics.lines.some((l) => l.start !== null));
   const lines = lyrics.lines.map(({ start, text, words }) => {
-    const parts = words.map(([, , word]) => el("span", { className: "word" }, word));
-    const node = el("p", { className: start === null ? "" : "timed" }, ...(parts.length ? parts : [text || "\u00a0"]));
+    const node = el("p", { className: start === null ? "" : "timed", dir: "auto" }, ...(words.length ? spelled(words) : [text || "\u00a0"]));
     if (start !== null) {
       node.tabIndex = -1;
       node.role = "button";
@@ -854,52 +868,74 @@ $("lyrics").onkeydown = (event) => {
   next?.scrollIntoView({ block: "center" });
 };
 
-let frame = 0;
+// How early the next line takes over, which gives it time to scroll into place before it is sung.
+const LEAD = 0.25;
+
+let timer;
 /** Keeps the lyrics in step until the music pauses or they are out of sight. */
-function follow(delay = 0) {
-  clearTimeout(frame);
-  frame = setTimeout(() => requestAnimationFrame(followLyrics), delay);
+function follow() {
+  clearTimeout(timer);
+  timer = setTimeout(followLyrics);
 }
-// Beside a game nobody watches closely, so the page then draws as little as it can.
-const watched = () => document.hasFocus();
-for (const change of ["focus", "blur"]) addEventListener(change, () => (follow(), pace()));
 addEventListener("resize", () => {
+  if (line) unlight(line);
   line?.classList.remove("sung");
   line = null;
   follow();
 });
 
+/** Lights up a line's words as they are sung. The browser moves a bright copy into view by itself,
+ * at the screen's full rate, so nothing has to be drawn or kept in time from here. */
+function light(node, words) {
+  const spans = node.querySelectorAll(".word");
+  const side = getComputedStyle(node).direction === "rtl" ? 100 : -100;
+  node.lights = words.flatMap(([start, end, text], i) => {
+    const inner = el("span", {}, text);
+    const cover = el("span", { className: "lit" }, inner);
+    cover.setAttribute("aria-hidden", true);
+    spans[i].append(cover);
+    const timing = { duration: Math.max(end - start, 0.05) * 1000, fill: "both" };
+    // Sliding both ways uncovers the copy without moving it.
+    const moves = [[cover, side], [inner, -side]];
+    return moves.map(([part, from]) => Object.assign(part.animate({ transform: [`translateX(${from}%)`, "none"] }, timing), { start }));
+  });
+}
+
+function unlight(node) {
+  for (const cover of node.querySelectorAll(".lit")) {
+    cover.classList.add("over");
+    setTimeout(() => cover.remove(), 300);
+  }
+  node.lights = null;
+}
+
 function followLyrics() {
   if (view().kind !== "now" || !lyrics.timed || lyrics.id !== state.current?.id || !$("lyrics").offsetParent) return;
   const now = position() - DELAY;
-  const index = lyrics.lines.findLastIndex(({ start }) => start !== null && start <= now);
+  const index = lyrics.lines.findLastIndex(({ start }) => start !== null && start <= now + LEAD);
   const node = index < 0 ? null : $("lyrics").children[index];
   if (node !== line) {
+    if (line) unlight(line);
     line?.classList.remove("sung");
     node?.classList.add("sung");
     line = node;
+    if (node) light(node, lyrics.lines[index].words);
     if (node && !(browsed && performance.now() - browsed < 10000) && !document.activeElement.matches(".timed")) {
       const top = node.offsetTop - ($("lyrics").clientHeight - node.offsetHeight) / 2;
       $("lyrics").scrollTo({ top, behavior: calm.matches ? "instant" : "smooth" });
     }
   }
-  const words = node ? lyrics.lines[index].words : [];
-  words.forEach(([start, end], i) => {
-    // Steps too small to notice, since each one is drawn.
-    const part = Math.min(Math.max((now - start) / (end - start || 1), 0), 1);
-    const sung = watched() ? Math.round(part * 20) / 20 : Math.ceil(part);
-    const word = node.children[i];
-    if (word.sung === sung) return;
-    word.sung = sung;
-    // Only the word being sung needs the costly gradient.
-    word.className = sung === 1 ? "word done" : sung ? "word now" : "word";
-    word.style.setProperty("--sung", `${sung * 100}%`);
-  });
-  if (!state.running) return;
-  if (watched()) return follow(42);
-  // Sleeps until the next word or line starts.
-  const starts = [...words.map(([start]) => start), lyrics.lines[index + 1]?.start].filter((start) => start > now);
-  follow(Math.min(Math.max(Math.min(...starts) - now, 0.05) * 1000, 2000));
+  for (const move of node?.lights ?? []) {
+    const at = (now - move.start) * 1000;
+    // Playing one that is over or still to come would start it at once.
+    if (state.running) move.startTime = document.timeline.currentTime - at;
+    else {
+      move.pause();
+      move.currentTime = at;
+    }
+  }
+  const next = lyrics.lines.slice(index + 1).find(({ start }) => start !== null);
+  if (state.running && next) timer = setTimeout(followLyrics, (next.start - LEAD - now) * 1000 + 5);
 }
 
 // Player
@@ -961,7 +997,7 @@ let shownPeople = "";
 /** Keeps the position and the bars moving while music plays. */
 function pace() {
   clearInterval(ticking);
-  if (state.running) ticking = setInterval(tick, watched() ? 250 : 1000);
+  if (state.running) ticking = setInterval(tick, 250);
 }
 
 function renderPlayer() {

@@ -407,7 +407,7 @@ fn art(row: &Value) -> String {
     .into()
 }
 
-fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
   match value {
     Value::Object(map) => map
       .get(key)

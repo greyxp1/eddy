@@ -161,9 +161,13 @@ main { grid-area: main; display: flex; flex-direction: column; min-height: 0; }
 #lyrics .timed { width: fit-content; color: #ffffff99; cursor: pointer; transform-origin: left; transition: color .2s, transform .3s; }
 #lyrics .timed:hover { color: #ffffffbf; }
 #lyrics .sung { color: #fff; transform: scale(1.08); }
+.whole { white-space: nowrap; }
+.word { position: relative; display: inline-block; white-space: pre; }
 #lyrics .sung .word { color: #ffffff99; }
-#lyrics .sung .done { color: #fff; }
-#lyrics .sung .now { color: transparent; background: linear-gradient(90deg, #fff var(--sung), #ffffff99 var(--sung)); background-clip: text; }
+/* The bright copy of a word. */
+.lit { position: absolute; inset: 0; overflow: hidden; color: #fff; }
+.lit span { display: block; }
+.over { opacity: 0; transition: opacity .3s; }
 #lyrics .note { color: var(--dim); font-size: 16px; font-weight: 400; }
 #lyrics.loading { display: grid; align-content: center; gap: 22px; mask: none; animation: pulse 1s ease-in-out infinite alternate; }
 #lyrics.loading i { height: 24px; border-radius: 6px; background: var(--hover); }

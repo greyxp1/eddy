@@ -20,7 +20,7 @@ use tracing::warn;
 
 use crate::music::{self, Page, Song};
 use crate::room::{Notice, Person, Room};
-use crate::{App, Result, lyrics, youtube};
+use crate::{App, Result, youtube};
 
 #[derive(Deserialize)]
 struct Access {
@@ -341,7 +341,7 @@ async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<V
         music::playlist(http, &playlist, next.as_deref()).await?
       ));
     }
-    Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await)),
+    Request::Lyrics { song } => return Ok(json!(viewer.app.lyrics(&song).await)),
     Request::Add { songs, next } => {
       let first = songs.first().map(|song| song.title.clone());
       let added = room
