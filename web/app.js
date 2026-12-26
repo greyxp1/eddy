@@ -398,6 +398,12 @@ $("query").onkeydown = (event) => {
   items[to]?.classList.add("selected");
 };
 $("query").onblur = () => ($("suggestions").hidden = true);
+// Discord keeps Ctrl+A for itself, so the first click selects the old search for replacing.
+$("query").onpointerdown = () => {
+  if (document.activeElement === $("query")) return;
+  // Clicking text that is still selected clears the selection after the click.
+  $("query").addEventListener("click", () => setTimeout(() => $("query").select()), { once: true });
+};
 
 function showSuggestions(list) {
   $("suggestions").replaceChildren(
