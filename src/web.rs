@@ -111,6 +111,10 @@ enum Request {
   Artist {
     artist: String,
   },
+  Playlist {
+    playlist: String,
+    next: Option<String>,
+  },
   Lyrics {
     song: Song,
   },
@@ -128,7 +132,7 @@ enum Request {
     entries: Vec<u64>,
   },
   Restore {
-    entry: u64,
+    entries: Vec<u64>,
   },
   Move {
     entry: u64,
@@ -224,6 +228,7 @@ async fn run(app: Arc<App>, guild: GuildId, instance: String, mut socket: WebSoc
   let room = app.room(guild);
   let mut changes = room.watch();
   changes.mark_changed();
+  let mut listed = None;
   let (replies, mut inbox) = mpsc::channel::<Value>(16);
   // Keeps proxies from closing a quiet socket and notices closed tabs.
   let mut ping = tokio::time::interval(Duration::from_secs(20));
@@ -245,7 +250,7 @@ async fn run(app: Arc<App>, guild: GuildId, instance: String, mut socket: WebSoc
       }
       Some(reply) = inbox.recv() => socket.send(Message::text(reply.to_string())).await,
       Ok(()) = changes.changed() => {
-        let mut state = room.snapshot();
+        let mut state = room.snapshot(&mut listed);
         state["channel"] = json!(room.channel().and_then(|c| app.channel_name(guild, c)));
         socket.send(Message::text(state.to_string())).await
       },
@@ -262,18 +267,22 @@ async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<V
   let http = &viewer.app.http;
   match request {
     Request::Search { query, tab, next } => {
-      let page = match link(http, &query).await? {
-        Some(songs) => Page {
-          songs,
-          ..Page::default()
-        },
-        None => music::search(http, &query, &tab, next.as_deref()).await?,
+      let next = next.as_deref();
+      let page = if query.starts_with("https://") {
+        link(http, &query, next).await?
+      } else {
+        music::search(http, &query, &tab, next).await?
       };
       return Ok(json!(page));
     }
     Request::Suggest { query } => return Ok(json!(music::suggest(http, &query).await?)),
     Request::Album { album } => return Ok(json!(music::album(http, &album).await?)),
     Request::Artist { artist } => return Ok(json!(music::artist(http, &artist).await?)),
+    Request::Playlist { playlist, next } => {
+      return Ok(json!(
+        music::playlist(http, &playlist, next.as_deref()).await?
+      ));
+    }
     Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await)),
     Request::Add { songs, next } => {
       return room
@@ -285,7 +294,7 @@ async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<V
     Request::Previous => room.previous()?,
     Request::Seek { seconds } => room.seek(seconds)?,
     Request::Remove { entries } => room.remove(&entries),
-    Request::Restore { entry } => room.restore(entry),
+    Request::Restore { entries } => room.restore(&entries),
     Request::Move { entry, before } => room.reorder(entry, before, person().await),
     Request::Jump { entry } => {
       room.jump(entry, person().await);
@@ -299,17 +308,29 @@ async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<V
   Ok(Value::Null)
 }
 
-/// Reads a pasted song or playlist link.
-async fn link(http: &reqwest::Client, query: &str) -> Result<Option<Vec<Song>>> {
-  if !query.starts_with("https://") {
-    return Ok(None);
-  }
-  if let Some(id) = youtube::video_id(query) {
-    return Ok(Some(vec![music::lookup(http, id).await?]));
-  }
-  let Some((_, list)) = query.split_once("list=") else {
-    return Err("That link isn't a YouTube song or playlist".into());
+/// Opens a pasted song or playlist link.
+async fn link(http: &reqwest::Client, query: &str, next: Option<&str>) -> Result<Page> {
+  let list = query.split_once("list=").map(|(_, list)| {
+    let id = list.split(['&', '#']).next().unwrap_or_default();
+    format!("VL{id}")
+  });
+  let Some(video) = youtube::video_id(query) else {
+    let list = list.ok_or("That link isn't a YouTube song or playlist")?;
+    let page = music::playlist(http, &list, next).await;
+    let page = page.ok().filter(|page| !page.songs.is_empty());
+    return page.ok_or("That playlist is private, empty or can't be opened".into());
   };
-  let list = list.split('&').next().unwrap_or_default();
-  Ok(Some(music::playlist(http, list).await?))
+  // A song opened from a playlist links to both.
+  let playlist = async {
+    music::playlist(http, list.as_deref()?, None)
+      .await
+      .ok()?
+      .heading
+  };
+  let (song, playlist) = tokio::join!(music::lookup(http, video), playlist);
+  Ok(Page {
+    songs: vec![song?],
+    tiles: playlist.into_iter().collect(),
+    ..Page::default()
+  })
 }

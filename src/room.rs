@@ -24,6 +24,8 @@ use crate::youtube;
 
 const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
+/// Keeps the queue small enough to send to every open player.
+const QUEUE: usize = 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Person {
@@ -278,20 +280,27 @@ impl Room {
     }
   }
 
-  pub fn snapshot(&self) -> Value {
+  /// What players show. The songs ahead are left out while they are the ones already `listed`.
+  pub fn snapshot(&self, listed: &mut Option<Vec<(u64, bool)>>) -> Value {
     let state = self.state();
-    json!({
+    let mut snapshot = json!({
       "type": "state",
       "current": state.current,
-      "queue": state.saved.queue,
-      "upcoming": state.upcoming,
       "position": state.position().as_secs_f64(),
       "running": state.since.is_some(),
       "paused": state.paused,
       "alone": state.alone,
       "loading": state.current.is_some() && state.handle.is_none(),
       "error": state.error,
-    })
+    });
+    let songs = state.saved.queue.iter().chain(&state.upcoming);
+    let songs = Some(songs.map(|e| (e.entry, e.picked)).collect());
+    if *listed != songs {
+      snapshot["queue"] = json!(state.saved.queue);
+      snapshot["upcoming"] = json!(state.upcoming);
+      *listed = songs;
+    }
+    snapshot
   }
 
   /// The playing song's title and artist.
@@ -400,8 +409,13 @@ impl Room {
     self.join(channel).await?;
     let (ids, idle) = {
       let mut state = self.state();
+      let space = QUEUE.saturating_sub(state.saved.queue.len());
+      if space == 0 {
+        return Err(format!("The queue is full at {QUEUE} songs").into());
+      }
       let entries: Vec<_> = songs
         .into_iter()
+        .take(space)
         .map(|s| state.entry(s, true, by.clone()))
         .collect();
       let ids: Vec<_> = entries.iter().map(|e| e.entry).collect();
@@ -497,7 +511,7 @@ impl Room {
           }
         }
       }
-      while state.trash.len() > 100 {
+      while state.trash.len() > QUEUE {
         state.trash.pop_front();
       }
       self.save(state);
@@ -507,24 +521,25 @@ impl Room {
     self.refill(false);
   }
 
-  /// Puts a removed song back where it was.
-  pub fn restore(self: &Arc<Self>, entry: u64) {
+  /// Puts removed songs back where they were.
+  pub fn restore(self: &Arc<Self>, entries: &[u64]) {
     {
       let mut state = self.state();
       let state = &mut *state;
-      let Some(at) = state.trash.iter().position(|(_, e)| e.entry == entry) else {
-        return;
-      };
-      let Some((i, entry)) = state.trash.remove(at) else {
-        return;
-      };
-      state.removed.remove(&entry.song.key());
-      let list = if entry.picked {
-        &mut state.saved.queue
-      } else {
-        &mut state.upcoming
-      };
-      list.insert(i.min(list.len()), entry);
+      // Each place was noted after the earlier removals, so the last one goes back first.
+      for id in entries.iter().rev() {
+        let at = state.trash.iter().rposition(|(_, e)| e.entry == *id);
+        let Some((i, entry)) = at.and_then(|at| state.trash.remove(at)) else {
+          continue;
+        };
+        state.removed.remove(&entry.song.key());
+        let list = if entry.picked {
+          &mut state.saved.queue
+        } else {
+          &mut state.upcoming
+        };
+        list.insert(i.min(list.len()), entry);
+      }
       self.save(state);
     }
     self.changed();

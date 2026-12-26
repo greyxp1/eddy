@@ -11,12 +11,13 @@
     <script src="app.js?v=VERSION" defer></script>
   </head>
   <body>
+    <div id="glow"></div>
     <header>
       <button id="home" aria-label="Now playing"><img src="icon.svg" alt=""></button>
       <button id="back" class="icon" aria-label="Back" hidden><svg viewBox="0 0 24 24"><path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg></button>
       <form id="search" role="search">
         <svg viewBox="0 0 24 24"><path d="m20.9 19.5-5.4-5.4a7 7 0 1 0-1.4 1.4l5.4 5.4zM4.5 10a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0"/></svg>
-        <input id="query" type="search" placeholder="Search songs, artists or albums" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
+        <input id="query" type="search" placeholder="Search songs, artists, albums or playlists" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
         <ul id="suggestions" hidden></ul>
       </form>
       <button id="more" class="icon" popovertarget="menu" aria-label="Options"><svg viewBox="0 0 24 24"><path d="M12 16.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3m0-6a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3m0-6a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3"/></svg></button>
@@ -31,6 +32,7 @@
         <button role="tab" data-tab="videos">Videos</button>
         <button role="tab" data-tab="albums">Albums</button>
         <button role="tab" data-tab="artists">Artists</button>
+        <button role="tab" data-tab="playlists">Playlists</button>
       </nav>
       <div id="heading"></div>
       <div id="results"></div>
@@ -41,7 +43,7 @@
       <div id="lyrics"></div>
     </section>
     <aside id="queue" aria-label="Up next">
-      <section><h2>Up next</h2><ol id="picked"></ol></section>
+      <section><div class="bar"><h2>Up next</h2><small id="count"></small><button id="clear">Clear</button></div><ol id="picked"></ol></section>
       <section><h2>Autoplay</h2><ol id="upcoming"></ol></section>
     </aside>
     <footer>

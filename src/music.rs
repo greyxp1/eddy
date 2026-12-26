@@ -46,14 +46,14 @@ impl Song {
   }
 }
 
-/// An album or artist.
+/// An album, artist or playlist.
 #[derive(Serialize)]
 pub struct Tile {
   id: String,
   title: String,
   subtitle: String,
   art: String,
-  artist: bool,
+  kind: &'static str,
 }
 
 #[derive(Default, Serialize)]
@@ -89,6 +89,7 @@ pub async fn search(http: &Client, query: &str, tab: &str, next: Option<&str>) -
       "videos" => "EgWKAQIQAWoKEAkQChAFEAMQBA==",
       "albums" => "EgWKAQIYAWoKEAkQChAFEAMQBA==",
       "artists" => "EgWKAQIgAWoKEAkQChAFEAMQBA==",
+      "playlists" => "EgWKAQIoAWoKEAkQChAFEAMQBA==",
       _ => "EgWKAQIIAWoKEAkQBRAKEAMQBA==",
     }}),
   };
@@ -104,7 +105,7 @@ pub async fn search(http: &Client, query: &str, tab: &str, next: Option<&str>) -
   };
   for row in rows {
     match tab {
-      "albums" | "artists" => page.tiles.extend(tile(row)),
+      "albums" | "artists" | "playlists" => page.tiles.extend(tile(row)),
       _ => page.songs.extend(song(row)),
     }
   }
@@ -154,11 +155,41 @@ pub async fn lookup(http: &Client, id: &str) -> Result<Song> {
     .ok_or_else(|| "YouTube Music doesn't have that song".into())
 }
 
-pub async fn playlist(http: &Client, id: &str) -> Result<Vec<Song>> {
-  let reply = api(http, "browse", json!({"browseId": format!("VL{id}")})).await?;
+/// A playlist's details and first hundred songs, or its next hundred.
+pub async fn playlist(http: &Client, id: &str, next: Option<&str>) -> Result<Page> {
+  let body = match next {
+    Some(token) => json!({"continuation": token}),
+    None => json!({"browseId": id}),
+  };
+  let reply = api(http, "browse", body).await?;
+  let heading = find(&reply, "musicResponsiveHeaderRenderer").map(|header| {
+    let author = string(&header["facepile"]["avatarStackViewModel"]["text"]["content"]);
+    let size = text(&header["secondSubtitle"]);
+    let parts = [author].into_iter().chain(size.split(" • "));
+    let parts = parts.filter(|part| !part.is_empty() && !part.ends_with("views"));
+    Tile {
+      id: id.into(),
+      title: text(&header["title"]),
+      subtitle: parts.collect::<Vec<_>>().join(", "),
+      art: art(header),
+      kind: "playlist",
+    }
+  });
   let mut rows = Vec::new();
   collect(&reply, "musicResponsiveListItemRenderer", &mut rows);
-  Ok(rows.into_iter().filter_map(song).collect())
+  // Removed and blocked songs stay listed greyed out.
+  rows.retain(|row| {
+    let policy = &row["musicItemRendererDisplayPolicy"];
+    policy != "MUSIC_ITEM_RENDERER_DISPLAY_POLICY_GREY_OUT"
+  });
+  Ok(Page {
+    heading,
+    songs: rows.into_iter().filter_map(song).collect(),
+    next: find(&reply, "continuationItemRenderer")
+      .and_then(|v| find(v, "continuationCommand")?["token"].as_str())
+      .map(Into::into),
+    ..Page::default()
+  })
 }
 
 pub async fn album(http: &Client, id: &str) -> Result<Page> {
@@ -175,11 +206,11 @@ pub async fn album(http: &Client, id: &str) -> Result<Page> {
       .map(|v| text(v).replace(" • ", ", "))
       .join(", "),
     art: art(header),
-    artist: false,
+    kind: "album",
   });
   Ok(Page {
     heading,
-    songs: playlist(http, list).await?,
+    songs: playlist(http, &format!("VL{list}"), None).await?.songs,
     ..Page::default()
   })
 }
@@ -193,7 +224,7 @@ pub async fn artist(http: &Client, id: &str) -> Result<Page> {
     title: text(&header["title"]),
     subtitle: text(&header["monthlyListenerCount"]),
     art: art(header),
-    artist: true,
+    kind: "artist",
   });
   let (songs, tiles) = tokio::join!(top_songs(http, &reply), releases(http, &reply));
   Ok(Page {
@@ -211,9 +242,9 @@ async fn top_songs(http: &Client, reply: &Value) -> Result<Vec<Song>> {
   };
   if let Some(list) = shelf["bottomEndpoint"]["browseEndpoint"]["browseId"]
     .as_str()
-    .and_then(|id| id.strip_prefix("VL"))
+    .filter(|id| id.starts_with("VL"))
   {
-    let mut songs = playlist(http, list).await?;
+    let mut songs = playlist(http, list, None).await?.songs;
     songs.truncate(TOP);
     return Ok(songs);
   }
@@ -280,14 +311,18 @@ fn tile(row: &Value) -> Option<Tile> {
     Some(title) => (title, &row["subtitle"]),
     None => (column(row, 0), column(row, 1)),
   };
-  let artist = page_id(&row["navigationEndpoint"], "MUSIC_PAGE_TYPE_ARTIST").is_some();
+  let page = find(&row["navigationEndpoint"], "pageType").map(string);
   let subtitle = text(subtitle).replace(" • ", ", ");
   Some(Tile {
     id: id.into(),
     title: text(title),
     subtitle: subtitle.trim_start_matches("Artist, ").into(),
     art: art(row),
-    artist,
+    kind: match page {
+      Some("MUSIC_PAGE_TYPE_ARTIST") => "artist",
+      Some("MUSIC_PAGE_TYPE_PLAYLIST") => "playlist",
+      _ => "album",
+    },
   })
 }
 
