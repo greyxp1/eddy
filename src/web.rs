@@ -57,11 +57,7 @@ impl Viewer {
       };
       let ctx = self.app.ctx.get().ok_or("still starting")?;
       let member = ctx.http.get_member(self.guild, user).await?;
-      let person = Person {
-        name: member.display_name().into(),
-        avatar: member.face(),
-      };
-      crate::Result::Ok((user, person))
+      crate::Result::Ok((user, Person::from(&member)))
     });
     found
       .await
@@ -160,10 +156,6 @@ pub fn router(app: Arc<App>) -> Router {
     .route("/", get(move || async move { Html(page) }))
     .route("/style.css", file("text/css", STYLE))
     .route("/app.js", file("text/javascript", SCRIPT))
-    .route(
-      "/icon.svg",
-      file("image/svg+xml", include_str!("../web/icon.svg")),
-    )
     .route("/ws", get(socket))
     .with_state(app)
 }
@@ -173,11 +165,15 @@ async fn socket(
   Query(access): Query<Access>,
   upgrade: WebSocketUpgrade,
 ) -> Response {
-  let guild = instance(&app, &access.instance).await;
-  match guild.and_then(|i| Ok(i.location.guild_id.ok_or("opened outside a server")?)) {
-    Ok(guild) => upgrade
+  let found = instance(&app, &access.instance).await;
+  let place = found.and_then(|i| {
+    let guild = i.location.guild_id.ok_or("opened outside a server")?;
+    Ok((guild, i.location.channel_id))
+  });
+  match place {
+    Ok((guild, channel)) => upgrade
       .max_message_size(1024 * 1024)
-      .on_upgrade(move |socket| run(app, guild, access.instance, socket)),
+      .on_upgrade(move |socket| run(app, guild, channel, access.instance, socket)),
     Err(e) => {
       warn!("refused a player: {e}");
       StatusCode::FORBIDDEN.into_response()
@@ -195,6 +191,7 @@ struct Instance {
 #[derive(Deserialize)]
 struct Location {
   guild_id: Option<GuildId>,
+  channel_id: Option<ChannelId>,
 }
 
 /// The page cannot be trusted about where it runs, so Discord is asked instead.
@@ -214,7 +211,13 @@ async fn instance(app: &App, id: &str) -> Result<Instance> {
   Ok(request.send().await?.error_for_status()?.json().await?)
 }
 
-async fn run(app: Arc<App>, guild: GuildId, instance: String, mut socket: WebSocket) {
+async fn run(
+  app: Arc<App>,
+  guild: GuildId,
+  opened: Option<ChannelId>,
+  instance: String,
+  mut socket: WebSocket,
+) {
   let viewer = Arc::new(Viewer {
     app: app.clone(),
     guild,
@@ -250,8 +253,17 @@ async fn run(app: Arc<App>, guild: GuildId, instance: String, mut socket: WebSoc
       }
       Some(reply) = inbox.recv() => socket.send(Message::text(reply.to_string())).await,
       Ok(()) = changes.changed() => {
+        let first = listed.is_none();
         let mut state = room.snapshot(&mut listed);
-        state["channel"] = json!(room.channel().and_then(|c| app.channel_name(guild, c)));
+        if first && let Some(ctx) = app.ctx.get() {
+          state["face"] = json!(ctx.cache.current_user().face());
+        }
+        // Until the music starts, the call is the one the player was opened in.
+        let channel = room.channel().or(opened);
+        let people = channel.map(|c| app.people(guild, c)).unwrap_or_default();
+        let named = channel.filter(|_| room.channel().is_some() || !people.is_empty());
+        state["channel"] = json!(named.and_then(|c| app.channel_name(guild, c)));
+        state["people"] = json!(people);
         socket.send(Message::text(state.to_string())).await
       },
       _ = ping.tick() => socket.send(Message::Ping(Default::default())).await,

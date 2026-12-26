@@ -8,10 +8,13 @@ const icons = {
   grip: "M4 8h16v2H4zm0 6h16v2H4z",
 };
 
+// Shown in the call before the rest are only counted.
+const FACES = 5;
+
 // The most songs the queue holds.
 const LIMIT = 1000;
 
-let state = { queue: [], upcoming: [], position: 0 };
+let state = { queue: [], upcoming: [], recent: [], people: [], position: 0 };
 let received = 0;
 let dragging = null;
 let seeking = false;
@@ -77,11 +80,9 @@ function credits(song) {
 
 const badge = (song) => (song.explicit ? [el("span", { className: "badge", title: "Explicit" }, "E")] : []);
 
-function added({ by }) {
-  if (!by) return [];
-  const face = el("img", { className: "face", src: by.avatar, alt: "", title: `Added by ${by.name}` });
-  return [face];
-}
+const avatar = (address) => address.replace(/\?size=\d+/, "?size=64");
+const face = (person, title) => el("img", { className: "face", src: avatar(person.avatar), alt: "", title });
+const added = ({ by }) => (by ? [face(by, `Added by ${by.name}`)] : []);
 
 function art(item, size) {
   // Discord only loads other sites through paths mapped in the developer portal.
@@ -164,6 +165,15 @@ let at = 0;
 const view = () => pages[at];
 history.replaceState({ at }, "");
 
+function shuffled(songs) {
+  const mixed = [...songs];
+  for (let i = mixed.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [mixed[i], mixed[j]] = [mixed[j], mixed[i]];
+  }
+  return mixed;
+}
+
 /** Shows a page, in place of the current one unless it should be possible to go back. */
 function show(next, back) {
   view().scroll = $("main").scrollTop;
@@ -184,14 +194,8 @@ async function addAll(target, shuffle) {
   render();
   while (target.next && target.songs.length < LIMIT && !target.failed) await (target.loading || load(target, target.next));
   const songs = target.songs.slice(0, LIMIT);
-  if (shuffle) {
-    for (let i = songs.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [songs[i], songs[j]] = [songs[j], songs[i]];
-    }
-  }
   if (target.failed) toast("Couldn't load the whole playlist, try again");
-  else await add(songs);
+  else await add(shuffle ? shuffled(songs) : songs);
   target.adding = false;
   if (target === view()) render();
 }
@@ -292,26 +296,29 @@ function markQueued() {
   }
 }
 
+function pill(name, action, props) {
+  const node = el("button", { className: "pill", ...props }, name);
+  node.onclick = action;
+  return node;
+}
+
 const section = (name, content) => el("section", {}, el("h2", {}, name), content);
 const grid = (nodes) => el("div", { className: "tiles" }, ...nodes);
 
 function render() {
   const current = view();
   const { kind, request, songs, tiles, heading } = current;
-  $("big").hidden = kind !== "now";
+  $("start").hidden = kind !== "now" || Boolean(state.current);
+  $("big").hidden = kind !== "now" || !state.current;
   $("main").hidden = kind === "now";
   $("back").hidden = at === 0;
-  if (kind === "now") return renderBig();
+  if (kind === "now") return state.current ? showLyrics() : renderStart();
   $("tabs").hidden = kind !== "search" || request.query.startsWith("https://");
   for (const tab of $("tabs").children) tab.setAttribute("aria-selected", tab.dataset.tab === request.tab);
   const about = [];
   if (heading) about.push(el("h1", {}, heading.title), el("small", {}, heading.subtitle));
   if (songs.length > 1 && kind !== "artist" && (heading || request.query?.startsWith("https://"))) {
-    const button = (name, title, shuffle) => {
-      const node = el("button", { className: "pill", title, disabled: Boolean(current.adding) }, name);
-      node.onclick = () => addAll(current, shuffle);
-      return node;
-    };
+    const button = (name, title, shuffle) => pill(name, () => addAll(current, shuffle), { title, disabled: Boolean(current.adding) });
     about.push(el("div", { className: "pills" }, button(current.adding ? "Adding songs" : "Add all", "Add every song to the queue"), button("Shuffle", "Add every song in random order", true)));
   }
   $("heading").className = heading?.kind === "artist" ? "round" : "";
@@ -338,9 +345,7 @@ function renderEnd() {
   const { loading, loaded, failed, next, songs, tiles } = view();
   const end = [];
   if (failed) {
-    const retry = el("button", { className: "pill" }, "Try again");
-    retry.onclick = () => load(view(), next);
-    end.push(el("p", {}, failed), retry);
+    end.push(el("p", {}, failed), pill("Try again", () => load(view(), next)));
   } else if (loading || !loaded) end.push("Loading");
   else if (!songs.length && !tiles.length) end.push("No results");
   $("end").replaceChildren(...end);
@@ -432,9 +437,19 @@ function item(entry) {
   const name = el("b", { title: `Play ${entry.title} now` }, entry.title);
   const meta = el("div", { className: "meta" }, name, el("small", {}, ...badge(entry), ...credits(entry)));
   image.onclick = meta.onclick = play;
-  const node = el("li", { className: "item" }, grip, image, meta, ...added(entry), el("time", {}, entry.length), icon("remove", "Remove", () => remove(entry)));
+  const node = el("li", { className: "item" }, image, meta, ...added(entry), el("time", {}, entry.length), grip, icon("remove", "Remove", () => remove(entry)));
   node.dataset.entry = entry.entry;
   grip.onpointerdown = (event) => startDrag(event, node, grip);
+  return node;
+}
+
+/** The playing song at the top of the queue, with bars that move along. */
+function playingItem(song) {
+  const name = el("b", { title: "Show lyrics" }, song.title);
+  const meta = el("div", { className: "meta" }, name, el("small", {}, ...badge(song), ...credits(song)));
+  const bars = el("span", { className: "bars" }, el("i"), el("i"), el("i"));
+  const node = el("li", { className: "item" }, art(song, 80), meta, ...added(song), bars);
+  node.onclick = showNow;
   return node;
 }
 
@@ -504,6 +519,81 @@ $("clear").onclick = async () => {
 
 $("showqueue").onclick = () => document.body.classList.toggle("queue");
 
+// Start
+
+// Rebuilt only when its songs change, which leaves someone's scrolling and hovering alone.
+let started = "";
+
+function renderStart() {
+  const { recent } = state;
+  const next = [...state.upcoming, ...state.recent].slice(0, 3);
+  const shows = JSON.stringify([recent, next].map((songs) => songs.map((song) => song.id)));
+  if (shows === started) return;
+  started = shows;
+  const pills = [];
+  if (state.upcoming.length) pills.push(pill("Start Autoplay", () => act("toggle")));
+  if (recent.length > 1) pills.push(pill("Shuffle recent", () => add(shuffled(recent)), { title: "Play your recent songs in random order" }));
+  const about = el("div", {}, el("h1", {}, "What are we playing?"), el("p", {}, "Search or paste a YouTube link"), el("div", { className: "pills" }, ...pills));
+  const fan = el("div", { className: "fan" }, ...next.map((song) => art(song, 320)));
+  const again = (song) => {
+    const node = el("button", { className: "tile", type: "button", title: `Play ${song.title}` }, art(song, 320), el("b", {}, song.title), el("small", {}, song.artist));
+    node.onclick = () => add([song]);
+    return node;
+  };
+  $("start").replaceChildren(el("div", { className: "hero" }, about, fan), ...(recent.length ? [section("Recently played", grid(recent.map(again)))] : []));
+}
+
+// Colours
+
+/** Turns a cover's strongest colour into one that stands out on the dark page. */
+function vivid(pixels) {
+  let best = { strength: 0.12, color: "#fff" };
+  for (let i = 0; i < pixels.length; i += 4) {
+    const [r, g, b] = pixels.slice(i, i + 3);
+    const max = Math.max(r, g, b);
+    const range = max - Math.min(r, g, b);
+    if (range / 255 <= best.strength) continue;
+    const hue = max === r ? (g - b) / range : max === g ? (b - r) / range + 2 : (r - g) / range + 4;
+    best = { strength: range / 255, color: `hsl(${hue * 60} 90% 68%)` };
+  }
+  return best.color;
+}
+
+let painted = "";
+
+/** Fades to a background in the covers' colours. Stretching a tiny picture blurs it for free. */
+async function paint(songs) {
+  const key = songs.map((song) => song.id).join();
+  if (key === painted) return;
+  painted = key;
+  const covers = songs.map((song) => Object.assign(art(song, 60), { loading: "eager" }));
+  await Promise.all(covers.map((cover) => new Promise((done) => cover.addEventListener("load", done, { once: true }))));
+  if (key !== painted) return;
+  const small = el("canvas", { width: 6, height: 4 });
+  const context = small.getContext("2d", { willReadFrequently: true });
+  context.imageSmoothingQuality = "high";
+  const columns = covers.length > 1 ? 3 : 1;
+  const [width, height] = [6 / columns, 4 / Math.ceil(covers.length / columns)];
+  covers.forEach((cover, i) => context.drawImage(cover, (i % columns) * width, Math.floor(i / columns) * height, width, height));
+  const picture = context.getImageData(0, 0, 6, 4);
+  const { data } = picture;
+  const accent = songs[0].id === state.current?.id && vivid(data);
+  // Averaging a cover dulls its colours.
+  for (let i = 0; i < data.length; i += 4) {
+    const grey = (data[i] + data[i + 1] + data[i + 2]) / 3;
+    for (let c = i; c < i + 3; c++) data[c] = grey + (data[c] - grey) * 2;
+  }
+  context.putImageData(picture, 0, 0);
+  document.documentElement.style.setProperty("--accent", accent || "");
+  const glow = el("canvas", { width: 96, height: 64 });
+  const large = glow.getContext("2d");
+  large.imageSmoothingQuality = "high";
+  large.drawImage(small, 0.5, 0.5, 5, 3, 0, 0, 96, 64);
+  const old = [...$("glow").children];
+  $("glow").append(glow);
+  setTimeout(() => old.forEach((node) => node.remove()), 1000);
+}
+
 // Now playing
 
 // Roughly how long sound takes to reach listeners through Discord.
@@ -513,27 +603,18 @@ let lyrics = { lines: [] };
 let line = null;
 let browsed = 0;
 
-function renderBig() {
-  const song = state.current;
-  $("big").classList.toggle("idle", !song);
-  if (!song) {
-    lyrics = { lines: [], note: "Search for something to play, or paste a YouTube link" };
-    $("cover").song = null;
-    $("cover").replaceChildren();
-    renderLyrics();
-    if (state.upcoming.length) {
-      const start = el("button", { className: "pill" }, "Start Autoplay");
-      start.onclick = () => act("toggle");
-      $("lyrics").append(start);
-    }
-    return;
-  }
-  if ($("cover").song !== song.entry) {
-    $("cover").song = song.entry;
-    const album = song.album ? [el("p", {}, albumLink(song))] : [];
-    $("cover").replaceChildren(art(song, 544), el("h1", {}, song.title, ...badge(song)), el("p", {}, ...credits(song)), ...album, ...(song.by ? [el("p", { className: "by" }, ...added(song), `Added by ${song.by.name}`)] : []));
-  }
-  if (lyrics.id !== song.id) loadLyrics(song);
+function renderCover(song) {
+  if ($("cover").song === song.entry) return;
+  $("cover").song = song.entry;
+  const cover = art(song, 544);
+  cover.loading = "eager";
+  const album = song.album ? [el("p", {}, albumLink(song))] : [];
+  const by = song.by ? [el("p", { className: "by" }, ...added(song), `Added by ${song.by.name}`)] : [];
+  $("cover").replaceChildren(cover, el("h1", {}, song.title, ...badge(song)), el("p", {}, ...credits(song)), ...album, ...by);
+}
+
+function showLyrics() {
+  if (lyrics.id !== state.current.id) loadLyrics(state.current);
   follow();
 }
 
@@ -612,7 +693,8 @@ function tick() {
   $("seek").max = total || 1;
   if (!seeking) $("seek").value = now;
   $("seek").style.setProperty("--at", `${total ? (now / total) * 100 : 0}%`);
-  $("time").textContent = total ? `${clock(now)} / ${clock(total)}` : "";
+  $("elapsed").textContent = total ? clock(now) : "";
+  $("total").textContent = total ? clock(total) : "";
 }
 setInterval(tick, 250);
 
@@ -639,19 +721,37 @@ function renderPlayer() {
   document.body.classList.toggle("loading", state.loading);
   $("toggle").setAttribute("aria-label", playing ? "Pause" : "Play");
   $("seek").disabled = !song || state.loading;
-  $("voice").textContent = !state.channel ? "" : state.alone ? `Paused, nobody is in ${state.channel}` : `Playing in ${state.channel}`;
+  document.body.classList.toggle("moving", state.running);
+  $("face").hidden = !state.face;
+  if (state.face && !$("face").src) $("face").src = avatar(state.face);
+  $("voice").textContent = !state.channel ? "" : state.alone ? `Paused, nobody is in ${state.channel}` : state.channel;
+  const people = JSON.stringify(state.people);
+  if ($("people").shows !== people) {
+    $("people").shows = people;
+    const rest = state.people.slice(FACES);
+    const more = rest.length ? [el("span", { className: "face", title: rest.map((person) => person.name).join(", ") }, `+${rest.length}`)] : [];
+    $("people").replaceChildren(...state.people.slice(0, FACES).map((person) => face(person, person.name)), ...more);
+  }
   if ($("now").song !== (song?.entry ?? null)) {
     $("now").song = song?.entry ?? null;
-    $("glow").replaceChildren(...(song ? [art(song, 60)] : []));
     if (song) {
       const image = art(song, 96);
       const name = el("b", { title: "Show lyrics" }, song.title);
       image.onclick = name.onclick = showNow;
       $("now").replaceChildren(image, el("div", { className: "meta" }, name, el("small", {}, ...badge(song), ...credits(song))));
-    } else $("now").replaceChildren(el("small", {}, "Join a voice channel, then add a song"));
+      $("playing").replaceChildren(playingItem(song));
+      renderCover(song);
+    } else $("playing").replaceChildren();
   }
+  if (!song) {
+    const hint = state.people.length ? "Pick a song to start" : "Join a voice channel, then pick a song";
+    if ($("now").textContent !== `Nothing playing${hint}`) $("now").replaceChildren(el("div", { className: "meta" }, el("b", {}, "Nothing playing"), el("small", {}, hint)));
+  }
+  const covers = song ? [song] : state.recent.slice(0, 6);
+  if (covers.length) paint(covers);
   document.title = song ? `${song.title}, ${song.artist}` : "Eddy";
-  if (view().kind === "now") renderBig();
+  document.body.classList.toggle("idle", !song);
+  if (view().kind === "now") render();
   tick();
 }
 

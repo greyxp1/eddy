@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serenity::all::{ChannelId, GuildId};
+use serenity::all::{ChannelId, GuildId, Member};
 use serenity::async_trait;
 use serenity::futures::future::join_all;
 use songbird::events::context_data::DisconnectReason;
@@ -26,11 +26,21 @@ const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
 /// Keeps the queue small enough to send to every open player.
 const QUEUE: usize = 1000;
+const RECENT: usize = 24;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Person {
   pub name: String,
   pub avatar: String,
+}
+
+impl From<&Member> for Person {
+  fn from(member: &Member) -> Self {
+    Self {
+      name: member.display_name().into(),
+      avatar: member.face(),
+    }
+  }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,6 +59,9 @@ struct Saved {
   history: VecDeque<Entry>,
   queue: Vec<Entry>,
 }
+
+/// What a player was last sent, as the songs ahead and the last one that ended.
+pub type Listed = Option<(Vec<(u64, bool)>, Option<u64>)>;
 
 type Download = Arc<OnceCell<Arc<[u8]>>>;
 
@@ -270,7 +283,7 @@ impl Room {
     self.changes.subscribe()
   }
 
-  fn changed(&self) {
+  pub fn changed(&self) {
     self.changes.send_replace(());
   }
 
@@ -280,8 +293,9 @@ impl Room {
     }
   }
 
-  /// What players show. The songs ahead are left out while they are the ones already `listed`.
-  pub fn snapshot(&self, listed: &mut Option<Vec<(u64, bool)>>) -> Value {
+  /// What players show. The songs ahead and behind are left out while they are the ones already
+  /// `listed`.
+  pub fn snapshot(&self, listed: &mut Listed) -> Value {
     let state = self.state();
     let mut snapshot = json!({
       "type": "state",
@@ -294,8 +308,13 @@ impl Room {
       "error": state.error,
     });
     let songs = state.saved.queue.iter().chain(&state.upcoming);
-    let songs = Some(songs.map(|e| (e.entry, e.picked)).collect());
+    let songs = songs.map(|e| (e.entry, e.picked)).collect();
+    let songs = Some((songs, state.saved.history.back().map(|e| e.entry)));
     if *listed != songs {
+      let mut seen = HashSet::new();
+      let recent = state.saved.history.iter().rev().map(|e| &e.song);
+      let recent = recent.filter(|s| seen.insert(s.key())).take(RECENT);
+      snapshot["recent"] = json!(recent.collect::<Vec<_>>());
       snapshot["queue"] = json!(state.saved.queue);
       snapshot["upcoming"] = json!(state.upcoming);
       *listed = songs;

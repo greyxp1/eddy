@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use room::Room;
+use room::{Person, Room};
 use serde_json::json;
 use serenity::all::{
   ActivityData, ChannelId, Command, CommandType, Context, CreateButton, CreateCommand,
@@ -57,6 +57,19 @@ impl App {
     Some(guild.channels.get(&channel)?.name.clone())
   }
 
+  /// Everyone in a voice channel, without the bots.
+  fn people(&self, guild: GuildId, channel: ChannelId) -> Vec<Person> {
+    let Some(guild) = self.ctx.get().and_then(|ctx| ctx.cache.guild(guild)) else {
+      return Vec::new();
+    };
+    let states = guild.voice_states.values();
+    let states = states.filter(|v| v.channel_id == Some(channel));
+    let members = states.filter_map(|v| guild.members.get(&v.user_id));
+    let mut people: Vec<_> = members.filter(|m| !m.user.bot).map(Person::from).collect();
+    people.sort_by(|a, b| a.name.cmp(&b.name));
+    people
+  }
+
   /// Shows the current song beside the bot in the member list.
   async fn follow(self: Arc<Self>, room: Arc<Room>) {
     let mut changes = room.watch();
@@ -99,7 +112,7 @@ impl EventHandler for Handler {
     }
   }
 
-  async fn voice_state_update(&self, ctx: Context, _: Option<VoiceState>, new: VoiceState) {
+  async fn voice_state_update(&self, ctx: Context, old: Option<VoiceState>, new: VoiceState) {
     let Some(guild) = new.guild_id else { return };
     let me = ctx.cache.current_user().id;
     let (channel, alone) = {
@@ -113,6 +126,12 @@ impl EventHandler for Handler {
     // The bot's own events decide when it has left, since others can arrive before it joins.
     if channel.is_some() || new.user_id == me {
       self.0.room(guild).presence(channel, alone).await;
+    }
+    // Open players show who is in the call.
+    if old.and_then(|v| v.channel_id) != new.channel_id
+      && let Some(room) = self.0.rooms.lock().unwrap().get(&guild)
+    {
+      room.changed();
     }
   }
 

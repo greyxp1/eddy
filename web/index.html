@@ -3,18 +3,19 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#030303">
+    <meta name="theme-color" content="#07080c">
     <meta name="referrer" content="no-referrer">
     <title>Eddy</title>
-    <link rel="icon" href="icon.svg">
     <link rel="stylesheet" href="style.css?v=VERSION">
     <script src="app.js?v=VERSION" defer></script>
   </head>
   <body>
     <div id="glow"></div>
     <header>
-      <button id="home" aria-label="Now playing"><img src="icon.svg" alt=""></button>
-      <button id="back" class="icon" aria-label="Back" hidden><svg viewBox="0 0 24 24"><path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg></button>
+      <div id="brand">
+        <button id="home" aria-label="Now playing"><img id="face" alt="" hidden><span>Eddy</span></button>
+        <button id="back" class="icon" aria-label="Back" hidden><svg viewBox="0 0 24 24"><path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg></button>
+      </div>
       <form id="search" role="search">
         <svg viewBox="0 0 24 24"><path d="m20.9 19.5-5.4-5.4a7 7 0 1 0-1.4 1.4l5.4 5.4zM4.5 10a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0"/></svg>
         <input id="query" type="search" placeholder="Search songs, artists, albums or playlists" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
@@ -38,28 +39,37 @@
       <div id="results"></div>
       <div id="end"></div>
     </main>
+    <section id="start" aria-label="Start" hidden></section>
     <section id="big" aria-label="Now playing">
       <div id="cover"></div>
       <div id="lyrics"></div>
     </section>
     <aside id="queue" aria-label="Up next">
+      <section><h2>Now playing</h2><ol id="playing"></ol></section>
       <section><div class="bar"><h2>Up next</h2><small id="count"></small><button id="clear">Clear</button></div><ol id="picked"></ol></section>
       <section><h2>Autoplay</h2><ol id="upcoming"></ol></section>
     </aside>
     <footer>
-      <input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="Position" disabled>
-      <div id="controls">
-        <button id="previous" class="icon" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg></button>
-        <button id="toggle" class="icon" aria-label="Play"><svg viewBox="0 0 24 24"><path id="play" d="M7 4v16l13-8z"/><path id="pause" d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg></button>
-        <button id="skip" class="icon" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg></button>
-        <span id="time"></span>
-      </div>
       <div id="now"></div>
+      <div id="player">
+        <div id="controls">
+          <button id="previous" class="icon" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg></button>
+          <button id="toggle" aria-label="Play"><svg viewBox="0 0 24 24"><path id="play" d="M8 5v14l11-7z"/><path id="pause" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg></button>
+          <button id="skip" class="icon" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg></button>
+        </div>
+        <div id="progress">
+          <time id="elapsed"></time>
+          <input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="Position" disabled>
+          <time id="total"></time>
+        </div>
+      </div>
       <div id="side">
+        <span id="people"></span>
         <span id="voice"></span>
         <button id="showqueue" class="icon" aria-label="Up next"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-8h4v2h-2v8.5a2.5 2.5 0 1 1-2-2.45z"/></svg></button>
       </div>
     </footer>
+
     <div id="toast" role="status"><span></span><button hidden></button></div>
   </body>
 </html>
