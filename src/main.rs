@@ -4,7 +4,7 @@ mod room;
 mod web;
 mod youtube;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,7 +29,7 @@ pub struct App {
   ctx: OnceLock<Context>,
   rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
   /// People whose open player has been matched to them.
-  viewers: Mutex<HashSet<UserId>>,
+  viewers: Mutex<Vec<UserId>>,
   state: PathBuf,
 }
 
@@ -55,6 +55,14 @@ impl App {
   fn channel_name(&self, guild: GuildId, channel: ChannelId) -> Option<String> {
     let guild = self.ctx.get()?.cache.guild(guild)?;
     Some(guild.channels.get(&channel)?.name.clone())
+  }
+
+  /// Forgets one of the pages someone has open.
+  fn release(&self, user: UserId) {
+    let mut viewers = self.viewers.lock().unwrap();
+    if let Some(i) = viewers.iter().position(|viewer| *viewer == user) {
+      viewers.swap_remove(i);
+    }
   }
 
   /// Everyone in a voice channel, without the bots.

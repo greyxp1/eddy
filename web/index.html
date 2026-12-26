@@ -9,46 +9,44 @@
     <link rel="stylesheet" href="style.css?v=VERSION">
     <script src="app.js?v=VERSION" defer></script>
   </head>
-  <body>
+  <body class="connecting">
     <div id="glow"></div>
-    <header>
+    <header inert>
       <div id="brand">
-        <button id="home" aria-label="Now playing"><img id="face" alt="" hidden><span>Eddy</span></button>
+        <button id="home" aria-label="Eddy, home"><img id="face" alt="" hidden><span>Eddy</span></button>
         <button id="back" class="icon" aria-label="Back" hidden><svg viewBox="0 0 24 24"><path d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg></button>
       </div>
       <form id="search" role="search">
         <svg viewBox="0 0 24 24"><path d="m20.9 19.5-5.4-5.4a7 7 0 1 0-1.4 1.4l5.4 5.4zM4.5 10a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0"/></svg>
-        <input id="query" type="search" placeholder="Search songs, artists, albums or playlists" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
-        <ul id="suggestions" hidden></ul>
+        <input id="query" type="search" placeholder="Search or paste a link" aria-label="Search" autocomplete="off" spellcheck="false" enterkeyhint="search">
       </form>
       <button id="more" class="icon" popovertarget="menu" aria-label="Options"><svg viewBox="0 0 24 24"><path d="M12 16.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3m0-6a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3m0-6a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3"/></svg></button>
       <div id="menu" popover>
-        <button id="reconnect">Reconnect audio</button>
-        <button id="stop">Stop and leave</button>
+        <button id="reconnect" title="Fixes sound that cuts out">Reconnect audio</button>
+        <button id="louder">Volume</button>
+        <button id="stop">Stop for everyone</button>
       </div>
     </header>
     <main id="main">
-      <nav id="tabs" role="tablist" hidden>
-        <button role="tab" data-tab="songs">Songs</button>
-        <button role="tab" data-tab="videos">Videos</button>
-        <button role="tab" data-tab="albums">Albums</button>
-        <button role="tab" data-tab="artists">Artists</button>
-        <button role="tab" data-tab="playlists">Playlists</button>
+      <nav id="tabs" aria-label="Kind of result" hidden>
+        <button data-tab="songs">Songs</button>
+        <button data-tab="videos">Videos</button>
+        <button data-tab="albums">Albums</button>
+        <button data-tab="artists">Artists</button>
+        <button data-tab="playlists">Playlists</button>
       </nav>
-      <div id="heading"></div>
-      <div id="results"></div>
-      <div id="end"></div>
+      <div id="suggestions" aria-label="Similar searches" role="group" hidden></div>
+      <div id="list">
+        <div id="heading"></div>
+        <div id="results"></div>
+        <div id="end" role="status"></div>
+      </div>
     </main>
     <section id="start" aria-label="Start" hidden></section>
     <section id="big" aria-label="Now playing">
       <div id="cover"></div>
-      <div id="lyrics"></div>
+      <div id="lyrics" tabindex="0" role="group" aria-label="Lyrics. Arrow keys pick a line and Enter plays from it."></div>
     </section>
-    <aside id="queue" aria-label="Up next">
-      <section><h2>Now playing</h2><ol id="playing"></ol></section>
-      <section><div class="bar"><h2>Up next</h2><small id="count"></small><button id="clear">Clear</button></div><ol id="picked"></ol></section>
-      <section><h2>Autoplay</h2><ol id="upcoming"></ol></section>
-    </aside>
     <footer>
       <div id="now"></div>
       <div id="player">
@@ -64,12 +62,23 @@
         </div>
       </div>
       <div id="side">
-        <span id="people"></span>
-        <span id="voice"></span>
-        <button id="showqueue" class="icon" aria-label="Up next"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-8h4v2h-2v8.5a2.5 2.5 0 1 1-2-2.45z"/></svg></button>
+        <button id="volume" class="icon" popovertarget="volumehelp" aria-label="Volume"><svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.500-4M14 3.200v2.100a7 7 0 0 1 0 13.400v2.100a9 9 0 0 0 0-17.600"/></svg></button>
+        <div id="volumehelp" popover tabindex="-1" autofocus><span class="mouse">Right-click Eddy in the call to set how loud it is for you.</span><span class="touch">Tap Eddy in the call to set how loud it is for you.</span></div>
+        <span class="people"></span>
+        <div class="where"><span class="voice"></span><small class="latest"></small></div>
+        <button id="showqueue" class="icon" aria-label="Up next" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 4h12v2H3zm0 4h8v2H3zm14-8h4v2h-2v8.5a2.5 2.5 0 1 1-2-2.45z"/></svg></button>
       </div>
     </footer>
+    <aside id="queue" aria-label="Up next">
+      <div id="call"><span class="people"></span><div class="where"><span class="voice"></span><small class="latest"></small></div></div>
+      <section><h2>Now playing</h2><ol id="playing"></ol></section>
+      <section id="next"><div class="bar"><h2>Up next</h2><small id="count"></small><button id="clear">Clear</button></div><ol id="picked"></ol></section>
+      <section id="later"><div class="bar"><h2>Autoplay</h2><small id="why"></small></div><ol id="upcoming"></ol></section>
+      <section id="earlier"><div class="bar"><h2>Recently played</h2><small>Add one again</small></div><ol id="past"></ol></section>
+    </aside>
 
-    <div id="toast" role="status"><span></span><button hidden></button></div>
+    <div id="connecting">Connecting</div>
+    <div id="offline" role="status">Connection lost, reconnecting</div>
+    <div id="toast" role="status"><span></span><button hidden inert></button></div>
   </body>
 </html>

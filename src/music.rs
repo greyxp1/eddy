@@ -4,6 +4,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serenity::futures::future::join_all;
+use tracing::warn;
 
 use crate::Result;
 use crate::youtube::string;
@@ -68,18 +69,16 @@ async fn api(http: &Client, endpoint: &str, mut body: Value) -> Result<Value> {
   body["context"] = json!({"client": {
     "clientName": "WEB_REMIX", "clientVersion": "1.20261220.01.00", "hl": "en"
   }});
-  Ok(
-    http
-      .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}"))
-      .query(&[("prettyPrint", "false")])
-      .header("Origin", "https://music.youtube.com")
-      .json(&body)
-      .send()
-      .await?
-      .error_for_status()?
-      .json()
-      .await?,
-  )
+  let request = http
+    .post(format!("https://music.youtube.com/youtubei/v1/{endpoint}"))
+    .query(&[("prettyPrint", "false")])
+    .header("Origin", "https://music.youtube.com")
+    .json(&body);
+  let load = async { request.send().await?.error_for_status()?.json().await };
+  load.await.map_err(|e| {
+    warn!("YouTube Music failed: {e}");
+    "Couldn't reach YouTube Music".into()
+  })
 }
 
 pub async fn search(http: &Client, query: &str, tab: &str, next: Option<&str>) -> Result<Page> {

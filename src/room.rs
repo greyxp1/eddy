@@ -3,7 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use songbird::events::context_data::DisconnectReason;
 use songbird::input::Input;
 use songbird::tracks::{Track, TrackHandle};
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird, TrackEvent};
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{OnceCell, broadcast, watch};
 use tracing::{error, info, warn};
 
 use crate::Result;
@@ -26,6 +26,8 @@ const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
 /// Keeps the queue small enough to send to every open player.
 const QUEUE: usize = 1000;
+const GONE: &str = "That song is no longer in the queue";
+const LATE: &str = "Too late to undo";
 const RECENT: usize = 24;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,6 +56,19 @@ struct Entry {
   by: Option<Person>,
 }
 
+/// Something a person did that the others in the call should hear about.
+#[derive(Clone)]
+pub struct Notice {
+  /// The page it was done on, which already knows.
+  pub page: u64,
+  pub by: Option<Person>,
+  pub text: String,
+  /// Removed songs, which anyone may bring back.
+  pub entries: Vec<u64>,
+  /// The song that was left and can be returned to.
+  pub back: Option<u64>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
   history: VecDeque<Entry>,
@@ -63,6 +78,22 @@ struct Saved {
 /// What a player was last sent, as the songs ahead and the last one that ended.
 pub type Listed = Option<(Vec<(u64, bool)>, Option<u64>)>;
 
+/// The song someone just left, for going back to it.
+struct Left {
+  song: Entry,
+  position: Duration,
+  paused: bool,
+  /// The song played instead, unless the music was stopped.
+  next: Option<Taken>,
+}
+
+/// A song and its former place.
+struct Taken {
+  entry: Entry,
+  queued: bool,
+  at: usize,
+}
+
 type Download = Arc<OnceCell<Arc<[u8]>>>;
 
 #[derive(Default)]
@@ -71,12 +102,16 @@ struct State {
   current: Option<Entry>,
   upcoming: Vec<Entry>,
   removed: HashSet<String>,
+  left: Option<Left>,
+  /// Where to pick up a song that is being returned to, and whether it was paused.
+  resume: Option<(u64, Duration, bool)>,
   /// Removed songs and their former places, for undoing.
   trash: VecDeque<(usize, Entry)>,
   downloads: VecDeque<(String, Download)>,
   handle: Option<TrackHandle>,
   channel: Option<ChannelId>,
   paused: bool,
+  paused_by: Option<Person>,
   alone: bool,
   offset: Duration,
   since: Option<Instant>,
@@ -97,6 +132,7 @@ pub struct Room {
   joining: tokio::sync::Mutex<()>,
   left: tokio::sync::Notify,
   changes: watch::Sender<()>,
+  pub notices: broadcast::Sender<Notice>,
 }
 
 struct Ended {
@@ -113,7 +149,7 @@ impl EventHandler for Ended {
     {
       warn!("playback failed: {e}");
     }
-    room.advance(Some(self.generation));
+    room.advance(self.generation);
     None
   }
 }
@@ -219,6 +255,36 @@ impl State {
     }
   }
 
+  /// Notes the current song and what is about to play instead, for going back.
+  fn leave(&mut self, next: Option<Taken>) {
+    let position = self.position();
+    if let Some(song) = self.current.clone() {
+      self.left = Some(Left {
+        song,
+        position,
+        paused: self.paused,
+        next,
+      });
+    }
+  }
+
+  fn find(&self, entry: u64) -> Option<Taken> {
+    let lists = [(true, &self.saved.queue), (false, &self.upcoming)];
+    lists.into_iter().find_map(|(queued, list)| {
+      let at = list.iter().position(|e| e.entry == entry)?;
+      let entry = list[at].clone();
+      Some(Taken { entry, queued, at })
+    })
+  }
+
+  /// Whether the song that was left can still be returned to.
+  fn returnable(&self, entry: u64) -> bool {
+    let current = self.current.as_ref().map(|e| e.entry);
+    self.left.as_ref().is_some_and(|left| {
+      left.song.entry == entry && current == left.next.as_ref().map(|t| t.entry.entry)
+    })
+  }
+
   fn end_current(&mut self) {
     self.generation += 1;
     self.offset = Duration::ZERO;
@@ -256,7 +322,10 @@ impl Room {
   ) -> Arc<Self> {
     let saved: Saved = read(&file);
     let entries = saved.history.iter().chain(&saved.queue);
-    let entries = entries.map(|e| e.entry).max().unwrap_or_default();
+    let last = entries.map(|e| e.entry).max().unwrap_or_default();
+    // Open players may still show songs from before a restart, whose numbers must stay unused.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let entries = last.max(now.map_or(0, |t| t.as_millis() as u64));
     let room = Arc::new(Self {
       guild,
       voice,
@@ -270,6 +339,7 @@ impl Room {
       joining: tokio::sync::Mutex::default(),
       left: tokio::sync::Notify::new(),
       changes: watch::Sender::new(()),
+      notices: broadcast::Sender::new(16),
     });
     room.refill(true);
     room
@@ -303,6 +373,7 @@ impl Room {
       "position": state.position().as_secs_f64(),
       "running": state.since.is_some(),
       "paused": state.paused,
+      "paused_by": state.paused_by,
       "alone": state.alone,
       "loading": state.current.is_some() && state.handle.is_none(),
       "error": state.error,
@@ -320,6 +391,25 @@ impl Room {
       *listed = songs;
     }
     snapshot
+  }
+
+  /// The title of the playing song, or of one ahead.
+  pub fn title(&self, entry: Option<u64>) -> Option<String> {
+    let state = self.state();
+    let mut songs = state.saved.queue.iter().chain(&state.upcoming);
+    let found = match entry {
+      Some(entry) => songs.find(|e| e.entry == entry),
+      None => state.current.as_ref(),
+    };
+    found.map(|e| e.song.title.clone())
+  }
+
+  pub fn playing(&self) -> Option<u64> {
+    self.state().current.as_ref().map(|e| e.entry)
+  }
+
+  pub fn paused(&self) -> bool {
+    self.state().paused
   }
 
   /// The playing song's title and artist.
@@ -365,6 +455,10 @@ impl Room {
       // Joining before Discord confirms the departure makes Songbird drop the new connection.
       let _ = tokio::time::timeout(Duration::from_secs(3), left).await;
     }
+    // Someone may have stopped the music meanwhile.
+    if self.channel().is_none() {
+      return Ok(());
+    }
     self.voice.join(self.guild, channel).await?;
     Ok(())
   }
@@ -372,6 +466,9 @@ impl Room {
   pub async fn stop(&self) {
     {
       let mut state = self.state();
+      // Resuming should be heard, even if the song was paused.
+      state.paused = false;
+      state.leave(None);
       state.end_current();
       state.channel = None;
       state.paused = false;
@@ -438,48 +535,81 @@ impl Room {
         .map(|s| state.entry(s, true, by.clone()))
         .collect();
       let ids: Vec<_> = entries.iter().map(|e| e.entry).collect();
-      let at = if next { 0 } else { state.saved.queue.len() };
+      // Songs left waiting should not play in place of the one just chosen.
+      let at = if next || state.current.is_none() {
+        0
+      } else {
+        state.saved.queue.len()
+      };
       state.saved.queue.splice(at..at, entries);
       state.error = None;
       self.save(&state);
-      (ids, state.current.is_none())
+      (ids, state.current.is_none().then_some(state.generation))
     };
-    if idle {
-      self.advance(None);
+    if let Some(generation) = idle {
+      self.advance(generation);
     } else {
       self.changed();
       self.preload();
     }
     self.refill(true);
-    Ok(json!({"entries": ids, "started": idle}))
+    Ok(json!({"entries": ids, "started": idle.is_some()}))
   }
 
-  pub async fn toggle(self: &Arc<Self>, channel: Option<ChannelId>) -> Result<()> {
+  pub async fn toggle(
+    self: &Arc<Self>,
+    paused: Option<bool>,
+    channel: Option<ChannelId>,
+    by: Option<Person>,
+  ) -> Result<bool> {
     self.join(channel).await?;
     let idle = {
       let mut state = self.state();
       if state.current.is_some() {
+        // Two people pausing together both want silence.
+        if paused == Some(state.paused) {
+          return Ok(false);
+        }
         state.paused = !state.paused;
+        state.paused_by = by;
         state.apply();
       }
-      state.current.is_none()
+      state.current.is_none().then_some(state.generation)
     };
-    if idle {
-      self.advance(None);
+    if let Some(generation) = idle {
+      self.advance(generation);
     }
     self.changed();
-    Ok(())
+    Ok(true)
   }
 
-  pub fn skip(self: &Arc<Self>) {
-    if self.channel().is_some() {
-      self.advance(None);
-    }
+  /// Skips a song, unless someone else already has.
+  pub fn skip(self: &Arc<Self>, entry: Option<u64>) -> bool {
+    let generation = {
+      let mut state = self.state();
+      let current = state.current.as_ref().map(|e| e.entry);
+      if state.channel.is_none() || (entry.is_some() && entry != current) {
+        return false;
+      }
+      if entry.is_some() {
+        let queued = !state.saved.queue.is_empty();
+        let next = state.saved.queue.first().or(state.upcoming.first());
+        let next = next.cloned().map(|entry| Taken {
+          entry,
+          queued,
+          at: 0,
+        });
+        state.leave(next);
+      }
+      state.generation
+    };
+    self.advance(generation);
+    true
   }
 
   /// Restarts the song, or returns to the one before it near the start.
   pub fn previous(self: &Arc<Self>) -> Result<()> {
-    {
+    let generation = {
       let mut state = self.state();
       if state.channel.is_none() {
         return Ok(());
@@ -493,26 +623,34 @@ impl Room {
         state.saved.queue.insert(0, last);
       } else {
         drop(state);
-        return self.seek(0.);
+        return self.seek(0., None).map(|_| ());
       }
-    }
-    self.advance(None);
+      state.generation
+    };
+    self.advance(generation);
     Ok(())
   }
 
-  pub fn seek(&self, seconds: f64) -> Result<()> {
+  pub fn seek(&self, seconds: f64, entry: Option<u64>) -> Result<bool> {
     {
       let mut state = self.state();
+      // The song may have changed while someone was choosing a place in it.
+      if entry.is_some() && entry != state.current.as_ref().map(|e| e.entry) {
+        return Ok(false);
+      }
+      if state.current.is_none() {
+        return Ok(false);
+      }
       let position = Duration::try_from_secs_f64(seconds)?;
-      let Some(handle) = &state.handle else {
-        return Ok(());
-      };
-      let _ = handle.seek(position);
+      // A song that is still loading starts from here instead.
+      if let Some(handle) = &state.handle {
+        let _ = handle.seek(position);
+      }
       state.offset = position;
       state.since = state.since.map(|_| Instant::now());
     }
     self.changed();
-    Ok(())
+    Ok(true)
   }
 
   pub fn remove(self: &Arc<Self>, entries: &[u64]) {
@@ -593,8 +731,28 @@ impl Room {
   }
 
   /// Skips straight to a queued or upcoming song.
-  pub fn jump(self: &Arc<Self>, entry: u64, by: Option<Person>) {
-    let first = self.state().saved.queue.first().map(|e| e.entry);
+  pub async fn jump(
+    self: &Arc<Self>,
+    entry: u64,
+    channel: Option<ChannelId>,
+    by: Option<Person>,
+  ) -> Result<()> {
+    let known = |state: &State| {
+      state.find(entry).is_some() || state.current.as_ref().is_some_and(|e| e.entry == entry)
+    };
+    if !known(&self.state()) {
+      return Err(GONE.into());
+    }
+    self.join(channel).await?;
+    let first = {
+      let mut state = self.state();
+      if state.current.as_ref().is_some_and(|e| e.entry == entry) {
+        return Ok(());
+      }
+      let next = state.find(entry).ok_or(GONE)?;
+      state.leave(Some(next));
+      state.saved.queue.first().map(|e| e.entry)
+    };
     if first != Some(entry) {
       self.reorder(entry, first, by);
     }
@@ -605,15 +763,51 @@ impl Room {
       .first()
       .is_some_and(|e| e.entry == entry)
     {
-      self.skip();
+      self.skip(None);
     }
+    Ok(())
   }
 
-  /// Plays the next song. An ended track passes its generation, so only the current one counts.
-  fn advance(self: &Arc<Self>, ended: Option<u64>) {
+  /// Returns to the song that was left by skipping, jumping to another one or stopping, as if neither
+  /// had happened. Fails once another song has been left or played.
+  pub async fn back(self: &Arc<Self>, entry: u64, channel: Option<ChannelId>) -> Result<()> {
+    if !self.state().returnable(entry) {
+      return Err(LATE.into());
+    }
+    self.join(channel).await?;
     let generation = {
       let mut state = self.state();
-      if state.channel.is_none() || ended.is_some_and(|g| g != state.generation) {
+      let state = &mut *state;
+      if !state.returnable(entry) {
+        return Err(LATE.into());
+      }
+      let left = state.left.take().ok_or(LATE)?;
+      state.current = None;
+      if let Some(Taken { entry, queued, at }) = left.next {
+        let list = if queued {
+          &mut state.saved.queue
+        } else {
+          &mut state.upcoming
+        };
+        list.insert(at.min(list.len()), entry);
+      }
+      let history = &mut state.saved.history;
+      if history.back().is_some_and(|e| e.entry == left.song.entry) {
+        history.pop_back();
+      }
+      state.resume = Some((left.song.entry, left.position, left.paused));
+      state.saved.queue.insert(0, left.song);
+      state.generation
+    };
+    self.advance(generation);
+    Ok(())
+  }
+
+  /// Plays the next song, unless the one that was seen playing has made way already.
+  fn advance(self: &Arc<Self>, seen: u64) {
+    let generation = {
+      let mut state = self.state();
+      if state.channel.is_none() || seen != state.generation {
         return;
       }
       state.end_current();
@@ -625,6 +819,12 @@ impl Room {
       } else {
         None
       };
+      if let Some((entry, position, paused)) = state.resume.take()
+        && state.current.as_ref().is_some_and(|e| e.entry == entry)
+      {
+        state.offset = position;
+        state.paused = paused;
+      }
       self.save(&state);
       state.current.is_some().then_some(state.generation)
     };
@@ -668,8 +868,12 @@ impl Room {
           };
           let _ = handle.add_event(event.into(), ended);
         }
+        if !state.offset.is_zero() {
+          let _ = handle.seek(state.offset);
+        }
         state.handle = Some(handle);
         state.failures = 0;
+        state.error = None;
         state.apply();
         Ok(())
       }
@@ -691,7 +895,7 @@ impl Room {
       if give_up {
         return self.stop().await;
       }
-      return self.advance(Some(generation));
+      return self.advance(generation);
     }
     self.changed();
     self.preload();
@@ -753,7 +957,8 @@ impl Room {
           return;
         }
         if fresh && !radios.is_empty() {
-          state.upcoming.clear();
+          // The next few stay, since someone may be looking forward to them.
+          state.upcoming.truncate(UPCOMING / 4);
         }
         let history = state.saved.history.iter().rev().take(100);
         let mut used: HashSet<_> = history
@@ -770,10 +975,11 @@ impl Room {
           let entry = state.entry(song, false, None);
           state.upcoming.push(entry);
         }
-        state.channel.is_some() && state.current.is_none() && !state.upcoming.is_empty()
+        let start = state.channel.is_some() && state.current.is_none();
+        (start && !state.upcoming.is_empty()).then_some(state.generation)
       };
-      if start {
-        room.advance(None);
+      if let Some(generation) = start {
+        room.advance(generation);
       } else {
         room.changed();
         room.preload();

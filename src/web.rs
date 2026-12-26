@@ -2,6 +2,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -18,16 +19,22 @@ use tokio::sync::{OnceCell, mpsc};
 use tracing::warn;
 
 use crate::music::{self, Page, Song};
-use crate::room::{Person, Room};
+use crate::room::{Notice, Person, Room};
 use crate::{App, Result, lyrics, youtube};
 
 #[derive(Deserialize)]
 struct Access {
   instance: String,
+  /// Who the page was matched to before.
+  known: Option<UserId>,
 }
+
+static PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Someone with the player open.
 struct Viewer {
+  page: u64,
+  known: Option<UserId>,
   app: Arc<App>,
   guild: GuildId,
   instance: String,
@@ -40,23 +47,26 @@ impl Viewer {
   }
 
   /// Discord tells who has the player open but not whose page this is, so it belongs to the one
-  /// person without a matched page.
+  /// person without a matched page. Pages remember the answer for when several return together.
   async fn person(&self) -> Option<&(UserId, Person)> {
     let found = self.person.get_or_try_init(async || {
       let users = self.users().await?;
       let user = {
         let mut viewers = self.app.viewers.lock().unwrap();
         let mut new = users.iter().filter(|user| !viewers.contains(user));
-        let user = match (new.next(), new.next()) {
-          (Some(user), None) => *user,
+        let known = self.known.filter(|user| users.contains(user));
+        let user = match (known, new.next(), new.next()) {
+          (Some(user), ..) => user,
+          (_, Some(user), None) => *user,
           _ if users.len() == 1 => users[0],
           _ => return Err("cannot tell people apart yet".into()),
         };
-        viewers.insert(user);
+        viewers.push(user);
         user
       };
       let ctx = self.app.ctx.get().ok_or("still starting")?;
-      let member = ctx.http.get_member(self.guild, user).await?;
+      let member = ctx.http.get_member(self.guild, user).await;
+      let member = member.inspect_err(|_| self.app.release(user))?;
       crate::Result::Ok((user, Person::from(&member)))
     });
     found
@@ -77,7 +87,7 @@ impl Viewer {
 impl Drop for Viewer {
   fn drop(&mut self) {
     if let Some((user, _)) = self.person.get() {
-      self.app.viewers.lock().unwrap().remove(user);
+      self.app.release(*user);
     }
   }
 }
@@ -118,11 +128,20 @@ enum Request {
     songs: Vec<Song>,
     next: bool,
   },
-  Toggle,
-  Skip,
+  Toggle {
+    /// Whether they want it paused, so that two people pausing together do not resume it.
+    paused: Option<bool>,
+  },
+  Skip {
+    entry: Option<u64>,
+  },
   Previous,
+  Back {
+    entry: u64,
+  },
   Seek {
     seconds: f64,
+    entry: Option<u64>,
   },
   Remove {
     entries: Vec<u64>,
@@ -173,7 +192,7 @@ async fn socket(
   match place {
     Ok((guild, channel)) => upgrade
       .max_message_size(1024 * 1024)
-      .on_upgrade(move |socket| run(app, guild, channel, access.instance, socket)),
+      .on_upgrade(move |socket| run(app, guild, channel, access, socket)),
     Err(e) => {
       warn!("refused a player: {e}");
       StatusCode::FORBIDDEN.into_response()
@@ -215,24 +234,29 @@ async fn run(
   app: Arc<App>,
   guild: GuildId,
   opened: Option<ChannelId>,
-  instance: String,
+  access: Access,
   mut socket: WebSocket,
 ) {
   let viewer = Arc::new(Viewer {
+    page: PAGES.fetch_add(1, Ordering::Relaxed),
     app: app.clone(),
     guild,
-    instance,
+    instance: access.instance,
+    known: access.known,
     person: OnceCell::new(),
-  });
-  let early = viewer.clone();
-  tokio::spawn(async move {
-    let _ = early.person().await;
   });
   let room = app.room(guild);
   let mut changes = room.watch();
   changes.mark_changed();
+  let mut notices = room.notices.subscribe();
   let mut listed = None;
   let (replies, mut inbox) = mpsc::channel::<Value>(16);
+  let (early, shown) = (viewer.clone(), room.clone());
+  tokio::spawn(async move {
+    if early.person().await.is_some() {
+      shown.changed();
+    }
+  });
   // Keeps proxies from closing a quiet socket and notices closed tabs.
   let mut ping = tokio::time::interval(Duration::from_secs(20));
   loop {
@@ -252,17 +276,28 @@ async fn run(
         continue;
       }
       Some(reply) = inbox.recv() => socket.send(Message::text(reply.to_string())).await,
+      Ok(notice) = notices.recv() => {
+        if notice.page == viewer.page {
+          continue;
+        }
+        let notice = json!({"type": "notice", "by": notice.by, "text": notice.text, "entries": notice.entries, "back": notice.back});
+        socket.send(Message::text(notice.to_string())).await
+      },
       Ok(()) = changes.changed() => {
         let first = listed.is_none();
         let mut state = room.snapshot(&mut listed);
         if first && let Some(ctx) = app.ctx.get() {
           state["face"] = json!(ctx.cache.current_user().face());
         }
+        // Tells the bot who this is when several players reconnect at once.
+        state["known"] = json!(viewer.person.get().map(|(user, _)| user));
         // Until the music starts, the call is the one the player was opened in.
-        let channel = room.channel().or(opened);
+        // It can also be opened from a text channel during a call.
+        let caller = viewer.person.get().and_then(|(user, _)| app.voice_channel(guild, *user));
+        let opened = opened.filter(|c| !app.people(guild, *c).is_empty());
+        let channel = room.channel().or(caller).or(opened);
         let people = channel.map(|c| app.people(guild, c)).unwrap_or_default();
-        let named = channel.filter(|_| room.channel().is_some() || !people.is_empty());
-        state["channel"] = json!(named.and_then(|c| app.channel_name(guild, c)));
+        state["channel"] = json!(channel.and_then(|c| app.channel_name(guild, c)));
         state["people"] = json!(people);
         socket.send(Message::text(state.to_string())).await
       },
@@ -277,6 +312,17 @@ async fn run(
 async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<Value> {
   let person = async || viewer.person().await.map(|(_, person)| person.clone());
   let http = &viewer.app.http;
+  let share = async |text: String, entries: Vec<u64>, back: Option<u64>| {
+    let by = person().await;
+    let _ = room.notices.send(Notice {
+      page: viewer.page,
+      by,
+      text,
+      entries,
+      back,
+    });
+  };
+  let tell = async |text: String, entries: Vec<u64>| share(text, entries, None).await;
   match request {
     Request::Search { query, tab, next } => {
       let next = next.as_deref();
@@ -297,25 +343,113 @@ async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<V
     }
     Request::Lyrics { song } => return Ok(json!(lyrics::lyrics(http, &song).await)),
     Request::Add { songs, next } => {
-      return room
+      let first = songs.first().map(|song| song.title.clone());
+      let added = room
         .add(songs, next, viewer.voice_channel().await, person().await)
-        .await;
+        .await?;
+      let count = added["entries"].as_array().map_or(0, Vec::len);
+      let title = match first {
+        Some(title) if count == 1 => title,
+        _ => format!("{count} songs"),
+      };
+      if added["started"] == true {
+        tell(format!("started {title}"), vec![]).await;
+      } else if count > 1 {
+        tell(format!("added {title}"), vec![]).await;
+      } else if next {
+        tell(format!("put {title} next"), vec![]).await;
+      }
+      return Ok(added);
     }
-    Request::Toggle => room.toggle(viewer.voice_channel().await).await?,
-    Request::Skip => room.skip(),
-    Request::Previous => room.previous()?,
-    Request::Seek { seconds } => room.seek(seconds)?,
-    Request::Remove { entries } => room.remove(&entries),
-    Request::Restore { entries } => room.restore(&entries),
-    Request::Move { entry, before } => room.reorder(entry, before, person().await),
-    Request::Jump { entry } => {
-      room.jump(entry, person().await);
-      if room.channel().is_none() {
-        room.toggle(viewer.voice_channel().await).await?;
+    Request::Toggle { paused } => {
+      let title = room.title(None);
+      let channel = viewer.voice_channel().await;
+      if !room.toggle(paused, channel, person().await).await? {
+        return Ok(Value::Null);
+      }
+      let done = match (title, room.paused()) {
+        (None, _) => "started the music".into(),
+        (Some(title), true) => format!("paused {title}"),
+        (Some(title), false) => format!("resumed {title}"),
+      };
+      tell(done, vec![]).await;
+    }
+    Request::Skip { entry } => {
+      let left = room.playing();
+      let title = room.title(None);
+      if room.skip(entry)
+        && let Some(title) = title
+      {
+        share(format!("skipped {title}"), vec![], left).await;
       }
     }
-    Request::Reconnect => room.reconnect().await?,
-    Request::Stop => room.stop().await,
+    Request::Back { entry } => {
+      room.back(entry, viewer.voice_channel().await).await?;
+      if let Some(title) = room.title(None) {
+        tell(format!("went back to {title}"), vec![]).await;
+      }
+    }
+    Request::Previous => {
+      let title = room.title(None);
+      room.previous()?;
+      if let (Some(old), Some(new)) = (title, room.title(None)) {
+        let done = if old == new {
+          "restarted"
+        } else {
+          "went back to"
+        };
+        tell(format!("{done} {new}"), vec![]).await;
+      }
+    }
+    Request::Seek { seconds, entry } => {
+      if !room.seek(seconds, entry)? {
+        return Ok(Value::Null);
+      }
+      let seconds = seconds as u64;
+      let place = format!("moved to {}:{:02}", seconds / 60, seconds % 60);
+      tell(place, vec![]).await;
+    }
+    Request::Remove { entries } => {
+      let mut titles = entries.iter().filter_map(|entry| room.title(Some(*entry)));
+      let title = titles.next();
+      let count = titles.count() + 1;
+      room.remove(&entries);
+      let done = match (title, count) {
+        (None, _) => return Ok(Value::Null),
+        (Some(title), 1) => format!("removed {title}"),
+        (_, count) => format!("removed {count} songs"),
+      };
+      tell(done, entries).await;
+    }
+    Request::Restore { entries } => room.restore(&entries),
+    Request::Move { entry, before } => {
+      let title = room.title(Some(entry));
+      room.reorder(entry, before, person().await);
+      if let Some(title) = title {
+        tell(format!("moved {title}"), vec![]).await;
+      }
+    }
+    Request::Jump { entry } => {
+      let left = room.playing();
+      let title = room.title(Some(entry));
+      room
+        .jump(entry, viewer.voice_channel().await, person().await)
+        .await?;
+      if let Some(title) = title {
+        share(format!("switched to {title}"), vec![], left).await;
+      }
+    }
+    Request::Reconnect => {
+      tell("is reconnecting the audio".into(), vec![]).await;
+      room.reconnect().await?;
+    }
+    Request::Stop => {
+      let left = room.playing();
+      room.stop().await;
+      if left.is_some() {
+        share("stopped the music".into(), vec![], left).await;
+      }
+    }
   }
   Ok(Value::Null)
 }
