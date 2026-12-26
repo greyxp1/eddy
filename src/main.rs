@@ -149,10 +149,10 @@ fn setting(name: &str) -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
   tracing_subscriber::fmt()
-    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "jukebox=info".into()))
+    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "eddy=info".into()))
     .init();
-  let token = std::fs::read_to_string(setting("JUKEBOX_TOKEN_FILE")?)?;
-  let state = PathBuf::from(setting("JUKEBOX_STATE")?);
+  let token = std::fs::read_to_string(setting("EDDY_TOKEN_FILE")?)?;
+  let state = PathBuf::from(setting("EDDY_STATE")?);
   let voice = Songbird::serenity();
   let app = Arc::new(App {
     http: youtube::http()?,
@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
     viewers: Mutex::default(),
     state,
   });
-  let listener = tokio::net::TcpListener::bind(setting("JUKEBOX_LISTEN")?).await?;
+  let listener = tokio::net::TcpListener::bind(setting("EDDY_LISTEN")?).await?;
   let intents = GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES;
   let mut client = serenity::Client::builder(token.trim(), intents)
     .event_handler(Handler(app.clone()))

@@ -11,13 +11,13 @@
     pkgs = nixpkgs.legacyPackages.${system};
   in {
     packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
-      pname = "jukebox";
+      pname = "eddy";
       version = "0.1.0";
       src = self;
       cargoLock.lockFile = ./Cargo.lock;
       nativeBuildInputs = [pkgs.cmake pkgs.pkg-config];
       buildInputs = [pkgs.libopus];
-      meta.mainProgram = "jukebox";
+      meta.mainProgram = "eddy";
     };
 
     devShells.${system}.default = pkgs.mkShell {
@@ -30,10 +30,10 @@
       lib,
       ...
     }: let
-      cfg = config.services.jukebox;
+      cfg = config.services.eddy;
     in {
-      options.services.jukebox = {
-        enable = lib.mkEnableOption "the Jukebox Discord music bot";
+      options.services.eddy = {
+        enable = lib.mkEnableOption "the Eddy Discord music bot";
         package = lib.mkOption {
           type = lib.types.package;
           default = self.packages.${system}.default;
@@ -51,28 +51,28 @@
       };
 
       config = lib.mkIf cfg.enable {
-        users.users.jukebox = {
+        users.users.eddy = {
           isSystemUser = true;
-          group = "jukebox";
+          group = "eddy";
         };
-        users.groups.jukebox = {};
+        users.groups.eddy = {};
 
-        systemd.services.jukebox = {
-          description = "Jukebox Discord music bot";
+        systemd.services.eddy = {
+          description = "Eddy Discord music bot";
           wantedBy = ["multi-user.target"];
           wants = ["network-online.target"];
           after = ["network-online.target"];
           environment = {
-            JUKEBOX_LISTEN = cfg.listenAddress;
-            JUKEBOX_TOKEN_FILE = "%d/token";
-            JUKEBOX_STATE = "%S/jukebox";
+            EDDY_LISTEN = cfg.listenAddress;
+            EDDY_TOKEN_FILE = "%d/token";
+            EDDY_STATE = "%S/eddy";
           };
           serviceConfig = {
             ExecStart = lib.getExe cfg.package;
             LoadCredential = "token:${cfg.tokenFile}";
-            User = "jukebox";
-            Group = "jukebox";
-            StateDirectory = "jukebox";
+            User = "eddy";
+            Group = "eddy";
+            StateDirectory = "eddy";
             StateDirectoryMode = "0700";
             Restart = "always";
             RestartSec = 10;

@@ -210,7 +210,7 @@ async fn instance(app: &App, id: &str) -> Result<Instance> {
     .http
     .get(url)
     .header("Authorization", ctx.http.token())
-    .header("User-Agent", "DiscordBot (jukebox, 0.1)");
+    .header("User-Agent", "DiscordBot (eddy, 0.1)");
   Ok(request.send().await?.error_for_status()?.json().await?)
 }
 

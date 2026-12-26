@@ -737,6 +737,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "eddy"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "flate2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serenity",
+ "songbird",
+ "symphonia",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1536,24 +1554,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "jukebox"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "flate2",
- "reqwest",
- "serde",
- "serde_json",
- "serenity",
- "songbird",
- "symphonia",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

@@ -650,7 +650,7 @@ function renderPlayer() {
       $("now").replaceChildren(image, el("div", { className: "meta" }, name, el("small", {}, ...badge(song), ...credits(song))));
     } else $("now").replaceChildren(el("small", {}, "Join a voice channel, then add a song"));
   }
-  document.title = song ? `${song.title}, ${song.artist}` : "Jukebox";
+  document.title = song ? `${song.title}, ${song.artist}` : "Eddy";
   if (view().kind === "now") renderBig();
   tick();
 }
