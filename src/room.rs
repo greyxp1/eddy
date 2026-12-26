@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serenity::all::{ChannelId, GuildId, Member};
+use serenity::all::{ChannelId, GuildId, Member, UserId};
 use serenity::async_trait;
 use serenity::futures::future::join_all;
 use songbird::events::context_data::DisconnectReason;
@@ -32,6 +32,9 @@ const RECENT: usize = 24;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Person {
+  /// Tells people apart when their names match.
+  #[serde(default)]
+  id: UserId,
   pub name: String,
   pub avatar: String,
 }
@@ -39,6 +42,7 @@ pub struct Person {
 impl From<&Member> for Person {
   fn from(member: &Member) -> Self {
     Self {
+      id: member.user.id,
       name: member.display_name().into(),
       avatar: member.face(),
     }
@@ -54,6 +58,12 @@ struct Entry {
   picked: bool,
   /// Who chose it.
   by: Option<Person>,
+}
+
+impl Entry {
+  fn owner(&self) -> Option<UserId> {
+    self.by.as_ref().map(|person| person.id)
+  }
 }
 
 /// Something a person did that the others in the call should hear about.
@@ -234,6 +244,33 @@ impl State {
       song,
       picked,
       by,
+    }
+  }
+
+  /// Queues someone's songs so that everyone who added some takes turns. Songs already queued keep
+  /// their order.
+  fn deal(&mut self, entries: Vec<Entry>) {
+    let Some(owner) = entries.first().map(Entry::owner) else {
+      return;
+    };
+    let queue = &mut self.saved.queue;
+    // Songs left waiting should not play in place of the one just chosen.
+    let (mut at, last) = match &self.current {
+      None => (0, queue.first().map(Entry::owner)),
+      Some(current) => match queue.iter().rposition(|e| e.owner() == owner) {
+        Some(last) => (last + 1, Some(owner)),
+        None => (0, Some(current.owner())),
+      },
+    };
+    let mut played: HashSet<_> = last.into_iter().collect();
+    for entry in entries {
+      // Everyone else has one turn first.
+      while queue.get(at).is_some_and(|e| played.insert(e.owner())) {
+        at += 1;
+      }
+      queue.insert(at, entry);
+      at += 1;
+      played = HashSet::from([owner]);
     }
   }
 
@@ -535,13 +572,11 @@ impl Room {
         .map(|s| state.entry(s, true, by.clone()))
         .collect();
       let ids: Vec<_> = entries.iter().map(|e| e.entry).collect();
-      // Songs left waiting should not play in place of the one just chosen.
-      let at = if next || state.current.is_none() {
-        0
+      if next {
+        state.saved.queue.splice(0..0, entries);
       } else {
-        state.saved.queue.len()
-      };
-      state.saved.queue.splice(at..at, entries);
+        state.deal(entries);
+      }
       state.error = None;
       self.save(&state);
       (ids, state.current.is_none().then_some(state.generation))
