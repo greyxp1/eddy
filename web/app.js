@@ -108,7 +108,7 @@ function art(item, size) {
     .replace(/=s\d+/, `=s${size}`)
     .replace(/^https:\/\/([\w-]+)\.(googleusercontent|ggpht)\.com/, "/art/$1")
     .replace(/^https:\/\/i\.ytimg\.com/, "/ytimg");
-  const image = el("img", { className: "art", src, alt: "", loading: "lazy" });
+  const image = el("img", { className: "art", src, alt: "", loading: "lazy", decoding: "async" });
   // Google briefly refuses covers when many are requested at once.
   let tries = 0;
   image.onerror = () => {
@@ -526,7 +526,10 @@ function item(entry) {
   };
   const meta = el("div", { className: "meta" }, el("b", { title: entry.title }, entry.title), el("small", {}, ...badge(entry), ...credits(entry)));
   const drop = icon("remove", `Remove ${entry.title}`, () => remove([id], `Removed ${entry.title}`));
-  const node = el("li", { className: "item" }, play, meta, ...added(entry), el("time", {}, entry.length), drop, grip);
+  const owner = entry.by?.name ?? "Autoplay";
+  const node = el("li", { className: "item", title: `Added by ${owner}` }, play, meta, ...added(entry), el("time", {}, entry.length), drop, grip);
+  node.dataset.owner = entry.by?.id ?? "autoplay";
+  node.dataset.ownerName = owner;
   node.dataset.entry = id;
   grip.onpointerdown = (event) => startDrag(event, node, grip);
   return node;
@@ -646,6 +649,15 @@ function renderQueue(glides = true) {
     return items.get(key);
   };
   const picked = state.queue.slice(0, shown).map(keep);
+  let previousOwner = null;
+  for (const node of picked) {
+    const owner = node.dataset.owner;
+    const startsTurn = owner !== previousOwner;
+    node.classList.toggle("turn-start", startsTurn);
+    if (startsTurn) node.dataset.turn = `Next turn · ${node.dataset.ownerName}`;
+    else delete node.dataset.turn;
+    previousOwner = owner;
+  }
   const upcoming = state.upcoming.map(keep);
   const fill = () => {
     arrange($("picked"), picked);
@@ -946,21 +958,39 @@ function position() {
   return Math.min(state.position + elapsed, total);
 }
 
+let lastDisplayedSecond = -1;
+let lastBars = 0;
+let barNodes = [];
+
 function tick() {
   if (document.hidden) return;
   const total = state.current ? duration(state.current) : 0;
   const now = seeking ? $("seek").valueAsNumber : position();
-  $("seek").max = total || 1;
+  const max = total || 1;
+  if ($("seek").max !== String(max)) $("seek").max = max;
   if (!seeking) $("seek").value = now;
   $("seek").style.setProperty("--at", `${total ? (now / total) * 100 : 0}%`);
-  $("seek").setAttribute("aria-valuetext", `${clock(now)} of ${clock(total)}`);
-  // Drawn four times a second, where a smooth animation would redraw at the screen's full rate.
-  if (state.running && !calm.matches) for (const bar of document.querySelectorAll(".bars i")) bar.style.transform = `scaleY(${0.3 + Math.random() * 0.7})`;
-  $("elapsed").textContent = total ? clock(now) : "";
-  $("total").textContent = total ? clock(total) : "";
+  // The slider moves every frame, while text and accessibility updates only change once a second.
+  const second = Math.floor(now);
+  if (second !== lastDisplayedSecond || !total) {
+    lastDisplayedSecond = second;
+    $("seek").setAttribute("aria-valuetext", `${clock(now)} of ${clock(total)}`);
+    $("elapsed").textContent = total ? clock(now) : "";
+    $("total").textContent = total ? clock(total) : "";
+  }
+  if (state.running && !calm.matches && performance.now() - lastBars >= 120) {
+    lastBars = performance.now();
+    for (const bar of barNodes) bar.style.transform = `scaleY(${0.3 + Math.random() * 0.7})`;
+  }
 }
 
 let ticking;
+
+function animate() {
+  ticking = 0;
+  tick();
+  if (state.running && !document.hidden) ticking = requestAnimationFrame(animate);
+}
 
 function seek(seconds, entry = state.current?.entry) {
   if (socket.readyState !== WebSocket.OPEN) return fail("Reconnecting, try again in a moment");
@@ -996,9 +1026,12 @@ let shownPeople = "";
 
 /** Keeps the position and the bars moving while music plays. */
 function pace() {
-  clearInterval(ticking);
-  if (state.running) ticking = setInterval(tick, 250);
+  if (ticking) cancelAnimationFrame(ticking);
+  ticking = 0;
+  if (state.running && !document.hidden) ticking = requestAnimationFrame(animate);
 }
+
+document.addEventListener("visibilitychange", pace);
 
 function renderPlayer() {
   const song = state.current;
@@ -1028,14 +1061,19 @@ function renderPlayer() {
   if ($("now").song !== (song?.entry ?? null)) {
     $("now").song = song?.entry ?? null;
     if (song) {
+      lastDisplayedSecond = -1;
       const image = art(song, 96);
       const name = link(song.title, showNow);
       name.title = "Show lyrics";
       image.onclick = showNow;
       $("now").replaceChildren(image, el("div", { className: "meta" }, el("b", {}, name), el("small", { className: "credits" }, ...badge(song), ...credits(song)), el("small", { className: "status" })));
       $("playing").replaceChildren(playingItem(song));
+      barNodes = [...$("playing").querySelectorAll(".bars i")];
       renderCover(song);
-    } else $("playing").replaceChildren();
+    } else {
+      $("playing").replaceChildren();
+      barNodes = [];
+    }
   }
   // Takes the artist's place while there is something to explain.
   const reason = state.loading ? "Loading" : state.alone ? "Resumes when someone joins" : state.paused && state.paused_by ? `Paused by ${state.paused_by.name}` : state.paused ? "Paused" : "";
