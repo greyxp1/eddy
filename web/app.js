@@ -528,8 +528,6 @@ function item(entry) {
   const drop = icon("remove", `Remove ${entry.title}`, () => remove([id], `Removed ${entry.title}`));
   const owner = entry.by?.name ?? (entry.picked ? "someone" : "Autoplay");
   const node = el("li", { className: "item", title: `Added by ${owner}` }, play, meta, ...added(entry), el("time", {}, entry.length), drop, grip);
-  node.dataset.owner = entry.by?.id ?? "autoplay";
-  node.dataset.ownerName = owner;
   node.dataset.entry = id;
   grip.onpointerdown = (event) => startDrag(event, node, grip);
   return node;
@@ -649,15 +647,6 @@ function renderQueue(glides = true) {
     return items.get(key);
   };
   const picked = state.queue.slice(0, shown).map(keep);
-  let previousOwner = null;
-  for (const node of picked) {
-    const owner = node.dataset.owner;
-    const startsTurn = owner !== previousOwner;
-    node.classList.toggle("turn-start", startsTurn);
-    if (startsTurn) node.dataset.turn = `Turn for ${node.dataset.ownerName}`;
-    else delete node.dataset.turn;
-    previousOwner = owner;
-  }
   const upcoming = state.upcoming.map(keep);
   const fill = () => {
     arrange($("picked"), picked);
@@ -673,8 +662,6 @@ function renderQueue(glides = true) {
     $("past").rows = new Map(past.map((song, i) => [song.id, rows[i]]));
     arrange($("past"), rows);
   }
-  const minutes = Math.round(state.queue.reduce((total, entry) => total + duration(entry), 0) / 60);
-  $("count").textContent = state.queue.length > 1 ? `${state.queue.length} songs, ${minutes} min` : "";
   $("why").textContent = state.queue.length ? "Once the queue is empty" : "Based on what you've played";
   // Moving or removing a song takes the keyboard focus along with it.
   if (!held || document.activeElement === focused) return;
