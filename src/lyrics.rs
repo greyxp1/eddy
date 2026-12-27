@@ -296,7 +296,8 @@ impl Find<'_> {
 
   /// Another recording's lyrics would drift, so its title and length must match.
   fn matches(&self, title: &Value, seconds: f64) -> bool {
-    plain(&clean(string(title))) == plain(self.title) && (seconds - self.length).abs() <= 3.
+    similar(&plain(&clean(string(title))), &plain(self.title))
+      && (seconds - self.length).abs() <= 3.
   }
 
   /// Songs are found by the names and album YouTube Music uses, in one of a few spellings.
@@ -582,28 +583,40 @@ impl Find<'_> {
   }
 
   async fn lrclib(&self) -> Result<Vec<Line>> {
+    let pick = |reply: &Value, check_artist: bool| -> Result<Vec<Line>> {
+      let artist = plain(self.artist);
+      let songs: Vec<_> = reply
+        .as_array()
+        .ok_or("invalid LRCLIB response")?
+        .iter()
+        .filter(|song| {
+          self.matches(
+            &song["trackName"],
+            song["duration"].as_f64().unwrap_or_default(),
+          ) && (!check_artist || plain(string(&song["artistName"])).contains(&artist))
+        })
+        .collect();
+      let mut timed = songs
+        .iter()
+        .map(|song| timed(string(&song["syncedLyrics"])));
+      if let Some(lines) = timed.find(|lines| !lines.is_empty()) {
+        return Ok(lines);
+      }
+      let mut text = songs.iter().map(|song| string(&song["plainLyrics"]).trim());
+      let text = text.find(|t| !t.is_empty()).unwrap_or_default();
+      Ok(untimed(text))
+    };
     let query = [("track_name", self.title), ("artist_name", self.artist)];
     let reply = self.get("https://lrclib.net/api/search", &query).await?;
-    let songs = reply
-      .as_array()
-      .ok_or("invalid LRCLIB response")?
-      .iter()
-      .filter(|song| {
-        self.matches(
-          &song["trackName"],
-          song["duration"].as_f64().unwrap_or_default(),
-        )
-      });
-    let songs: Vec<_> = songs.collect();
-    let mut timed = songs
-      .iter()
-      .map(|song| timed(string(&song["syncedLyrics"])));
-    if let Some(lines) = timed.find(|lines| !lines.is_empty()) {
+    let lines = pick(&reply, false)?;
+    if !lines.is_empty() || self.artist.is_empty() {
       return Ok(lines);
     }
-    let mut text = songs.iter().map(|song| string(&song["plainLyrics"]).trim());
-    let text = text.find(|t| !t.is_empty()).unwrap_or_default();
-    Ok(untimed(text))
+    // Transliterated titles can differ in spelling from LRCLIB's indexed title.
+    let reply = self
+      .get("https://lrclib.net/api/search", &[("q", self.artist)])
+      .await?;
+    pick(&reply, true)
   }
 }
 
@@ -780,4 +793,31 @@ fn plain(title: &str) -> String {
     })
     .flat_map(char::to_lowercase)
     .collect()
+}
+
+/// Allows minor transliteration differences (such as "Fog Il" vs "Foug El") without conflating numbered tracks.
+fn similar(a: &str, b: &str) -> bool {
+  if a == b {
+    return true;
+  }
+  let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+  if a.len().min(b.len()) < 5
+    || !a
+      .iter()
+      .filter(|c| c.is_ascii_digit())
+      .eq(b.iter().filter(|c| c.is_ascii_digit()))
+  {
+    return false;
+  }
+  let mut prev: Vec<usize> = (0..=b.len()).collect();
+  let mut curr = vec![0; b.len() + 1];
+  for (i, &ca) in a.iter().enumerate() {
+    curr[0] = i + 1;
+    for (j, &cb) in b.iter().enumerate() {
+      let cost = usize::from(ca != cb);
+      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+    }
+    std::mem::swap(&mut prev, &mut curr);
+  }
+  prev[b.len()] * 4 <= a.len().max(b.len())
 }
