@@ -18,6 +18,7 @@ use serenity::all::{ChannelId, GuildId, UserId};
 use tokio::sync::{OnceCell, mpsc};
 use tracing::warn;
 
+use crate::lyrics::Sheet;
 use crate::music::{self, Page, Song};
 use crate::room::{Notice, Person, Room};
 use crate::{App, Result, youtube};
@@ -267,7 +268,7 @@ async fn run(
         let Ok(call) = serde_json::from_str::<Call>(&text) else { continue };
         let (viewer, room, replies) = (viewer.clone(), room.clone(), replies.clone());
         tokio::spawn(async move {
-          let reply = match handle(&viewer, &room, call.request).await {
+          let reply = match handle(&viewer, &room, call.request, call.id, &replies).await {
             Ok(result) => json!({"id": call.id, "result": result}),
             Err(e) => json!({"id": call.id, "error": e.to_string()}),
           };
@@ -309,7 +310,13 @@ async fn run(
   }
 }
 
-async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<Value> {
+async fn handle(
+  viewer: &Viewer,
+  room: &Arc<Room>,
+  request: Request,
+  id: u64,
+  replies: &mpsc::Sender<Value>,
+) -> Result<Value> {
   let person = async || viewer.person().await.map(|(_, person)| person.clone());
   let http = &viewer.app.http;
   let share = async |text: String, entries: Vec<u64>, back: Option<u64>| {
@@ -341,7 +348,19 @@ async fn handle(viewer: &Viewer, room: &Arc<Room>, request: Request) -> Result<V
         music::playlist(http, &playlist, next.as_deref()).await?
       ));
     }
-    Request::Lyrics { song } => return Ok(json!(viewer.app.lyrics(&song).await?)),
+    Request::Lyrics { song } => {
+      let mut rx = viewer.app.lyrics(song)?;
+      loop {
+        let sheet = rx.borrow_and_update().clone();
+        match sheet {
+          Sheet::Loading => {}
+          Sheet::Preview(lines) => replies.send(json!({"id": id, "preview": &*lines})).await?,
+          Sheet::Ready(lines) => return Ok(json!(&*lines)),
+          Sheet::Failed => return Err("Couldn't check all lyric sources".into()),
+        }
+        rx.changed().await?;
+      }
+    }
     Request::Add { songs, next } => {
       let first = songs.first().map(|song| song.title.clone());
       let added = room

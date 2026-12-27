@@ -166,10 +166,10 @@ let socket;
 let calls = 0;
 const pending = new Map();
 
-function call(type, details) {
+function call(type, details, preview) {
   return new Promise((resolve, reject) => {
     if (socket?.readyState !== WebSocket.OPEN) return reject(new Error("Reconnecting, try again in a moment"));
-    pending.set(++calls, { resolve, reject });
+    pending.set(++calls, { resolve, reject, preview });
     socket.send(JSON.stringify({ ...details, type, id: calls }));
   });
 }
@@ -798,9 +798,17 @@ async function loadLyrics({ entry, picked, by, ...song }) {
   const mine = (lyrics = { id: song.id, lines: [], note: "Loading lyrics", loading: true });
   renderLyrics();
   try {
-    mine.lines = await call("lyrics", { song });
+    const lines = await call("lyrics", { song }, (preview) => {
+      if (mine !== lyrics) return;
+      mine.lines = preview;
+      mine.loading = false;
+      mine.note = "";
+      renderLyrics();
+    });
+    mine.lines = lines;
     mine.note = mine.lines.length ? "" : "No lyrics found for this song";
   } catch (error) {
+    if (mine.lines.length) return;
     mine.note = error.message;
     mine.failed = true;
   }
@@ -1196,7 +1204,8 @@ function connect() {
       return;
     }
     if (message.type !== "state") {
-      const { resolve, reject } = pending.get(message.id);
+      const { resolve, reject, preview } = pending.get(message.id);
+      if (message.preview) return preview?.(message.preview);
       pending.delete(message.id);
       return message.error ? reject(new Error(message.error)) : resolve(message.result);
     }

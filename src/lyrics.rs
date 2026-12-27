@@ -1,15 +1,17 @@
-//! Lyrics timed by word from Better Lyrics (https://betterlyrics.org), NetEase or Kugou, or by line
-//! from LRCLIB or YouTube Music. Each source is sometimes timed to another recording, so they are
-//! checked against each other.
+//! Synced lyrics from several catalogs, cross-checked against the same recording.
 
+use serenity::futures::future::{BoxFuture, join_all};
 use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use flate2::read::ZlibDecoder;
 use reqwest::{Client, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -20,7 +22,7 @@ use crate::youtube::string;
 /// How far apart two sources may be, in seconds, and still agree.
 const CLOSE: f64 = 0.5;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Line {
   start: Option<f64>,
   text: String,
@@ -28,8 +30,71 @@ pub struct Line {
   words: Vec<(f64, f64, String)>,
 }
 
-pub async fn lyrics(http: &Client, song: &Song) -> Result<Vec<Line>> {
-  let first = lookup(http, song, true).await;
+#[derive(Clone)]
+pub enum Sheet {
+  Loading,
+  Preview(Arc<Vec<Line>>),
+  Ready(Arc<Vec<Line>>),
+  Failed,
+}
+
+fn cached(file: &Path) -> Option<Vec<Line>> {
+  let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+  let lines: Vec<Line> = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+  let days = if lines.iter().any(|l| !l.words.is_empty()) {
+    30
+  } else {
+    1
+  };
+  (!lines.is_empty() && age < Duration::from_secs(days * 86400)).then_some(lines)
+}
+
+fn save(file: &Path, lines: &[Line]) -> crate::Result<()> {
+  let dir = file.parent().unwrap();
+  std::fs::create_dir_all(dir)?;
+  crate::room::write(file, &lines)?;
+  let mut files: Vec<_> = std::fs::read_dir(dir)?
+    .flatten()
+    .filter(|f| f.path().extension().is_some_and(|ext| ext == "json"))
+    .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+    .collect();
+  if files.len() > 512 {
+    files.sort_unstable();
+    for (_, path) in files.iter().take(files.len() - 512) {
+      let _ = std::fs::remove_file(path);
+    }
+  }
+  Ok(())
+}
+
+pub async fn load(
+  http: &Client,
+  song: &Song,
+  dir: &Path,
+  tx: &watch::Sender<Sheet>,
+) -> Result<Vec<Line>> {
+  let file = dir.join("lyrics").join(format!("{}.json", song.id));
+  let path = file.clone();
+  if let Some(lines) = tokio::task::spawn_blocking(move || cached(&path)).await? {
+    return Ok(lines);
+  }
+  let lines = lyrics(http, song, tx).await?;
+  if lines.is_empty() {
+    return Ok(lines);
+  }
+  Ok(
+    tokio::task::spawn_blocking(move || {
+      if let Err(error) = save(&file, &lines) {
+        warn!("cannot cache lyrics: {error}");
+      }
+      lines
+    })
+    .await?,
+  )
+}
+
+async fn lyrics(http: &Client, song: &Song, tx: &watch::Sender<Sheet>) -> Result<Vec<Line>> {
+  let first = lookup(http, song, true, tx).await;
   if first.as_ref().is_ok_and(|lines| !lines.is_empty()) {
     return first;
   }
@@ -45,30 +110,36 @@ pub async fn lyrics(http: &Client, song: &Song) -> Result<Vec<Line>> {
     return first;
   };
   let title = string(&row["title"]["runs"][0]["text"]);
-  let by = &row["longBylineText"]["runs"];
-  let artist = string(&by[0]["text"]);
-  if title.is_empty()
-    || artist.is_empty()
-    || !title
-      .chars()
-      .chain(artist.chars())
-      .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c))
-    || (title == song.title && artist == song.artist)
-  {
-    return first;
-  }
-  let localized = Song {
+  let mut localized = Song {
     title: title.into(),
-    artist: artist.into(),
     length: song.length.clone(),
     id: song.id.clone(),
     ..Song::default()
   };
-  let lines = lookup(http, &localized, false).await?;
+  crate::music::byline(&mut localized, &row["longBylineText"]);
+  if localized.album.is_empty() {
+    localized.album.clone_from(&song.album);
+  }
+  let arabic = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c));
+  if title.is_empty()
+    || localized.artist.is_empty()
+    || ![title, &localized.artist, &localized.album]
+      .into_iter()
+      .any(arabic)
+    || (title == song.title && localized.artist == song.artist && localized.album == song.album)
+  {
+    return first;
+  }
+  let lines = lookup(http, &localized, false, tx).await?;
   if lines.is_empty() { first } else { Ok(lines) }
 }
 
-async fn lookup(http: &Client, song: &Song, original: bool) -> Result<Vec<Line>> {
+async fn lookup(
+  http: &Client,
+  song: &Song,
+  original: bool,
+  tx: &watch::Sender<Sheet>,
+) -> Result<Vec<Line>> {
   let title = clean(&song.title);
   let artist = match song.artists.first() {
     Some(artist) => artist.name.as_str(),
@@ -81,37 +152,39 @@ async fn lookup(http: &Client, song: &Song, original: bool) -> Result<Vec<Line>>
     artist: artist.trim(),
     length: song.seconds() as f64,
   };
-  let (better, netease, kugou, lrclib, youtube) = tokio::join!(
-    find.better(),
-    find.netease(),
-    find.kugou(),
-    find.lrclib(),
-    async {
-      if original {
-        find.youtube().await
-      } else {
-        Ok(Vec::new())
-      }
-    }
-  );
-  // From the best timed to the least.
-  let mut found = Vec::new();
-  let mut failed = false;
-  for (source, result) in [
-    ("Better Lyrics", better),
-    ("NetEase", netease),
-    ("Kugou", kugou),
-    ("LRCLIB", lrclib),
-    ("YouTube Music", youtube),
-  ] {
-    match result {
-      Ok(lines) => found.push(lines),
-      Err(error) => {
-        failed = true;
-        warn!(source, song = %song.id, "lyrics lookup failed: {error}");
-      }
-    }
+  // join_all preserves the preference order for ties regardless of response time.
+  let mut sources: Vec<(&str, BoxFuture<'_, Result<Vec<Line>>>)> = vec![
+    ("Better Lyrics", Box::pin(find.better())),
+    ("lrc.red", Box::pin(find.red())),
+    ("NetEase", Box::pin(find.netease())),
+    ("QQ", Box::pin(find.qq())),
+    ("Kugou", Box::pin(find.kugou())),
+    ("LRCLIB", Box::pin(find.lrclib())),
+  ];
+  if original {
+    sources.push(("YouTube Music", Box::pin(find.youtube())));
+    sources.push(("Unison", Box::pin(find.unison())));
   }
+  let results = join_all(sources.into_iter().map(|(source, fetch)| async move {
+    let result = fetch.await;
+    match &result {
+      Ok(lines) if lines.iter().any(|line| line.start.is_some()) => {
+        tx.send_if_modified(|sheet| {
+          if !matches!(sheet, Sheet::Loading) {
+            return false;
+          }
+          *sheet = Sheet::Preview(Arc::new(lines.clone()));
+          true
+        });
+      }
+      Err(error) => warn!(source, song = %song.id, "lyrics lookup failed: {error}"),
+      _ => {}
+    }
+    result
+  }))
+  .await;
+  let failed = results.iter().any(Result::is_err);
+  let found = results.into_iter().flatten().collect();
   let lines = choose(found);
   if failed && lines.is_empty() {
     return Err("Couldn't check all lyric sources".into());
@@ -258,10 +331,16 @@ impl Find<'_> {
     if self.song.album.is_empty() && names.is_empty() {
       return load(self.title, self.artist, None).await;
     }
-    let album = Some(self.song.album.as_str());
+    let album = (!self.song.album.is_empty()).then_some(self.song.album.as_str());
     let (short, full, loose) = tokio::join!(
       load(self.title, self.artist, album),
-      load(&self.song.title, &names, album),
+      async {
+        if names.is_empty() || (self.song.title == self.title && names == self.artist) {
+          Ok(Vec::new())
+        } else {
+          load(&self.song.title, &names, album).await
+        }
+      },
       load(self.title, self.artist, None)
     );
     let mut best = Vec::new();
@@ -322,6 +401,90 @@ impl Find<'_> {
     Ok(lines)
   }
 
+  async fn unison(&self) -> Result<Vec<Line>> {
+    let reply = self
+      .get(
+        "https://unison.betterlyrics.org/lyrics",
+        &[("v", &self.song.id)],
+      )
+      .await;
+    let reply = match reply {
+      Err(e) if e.status() == Some(StatusCode::NOT_FOUND) => return Ok(Vec::new()),
+      other => other?,
+    };
+    let data = &reply["data"];
+    if reply["success"] != true || data["videoId"] != self.song.id {
+      return Err("invalid Unison response".into());
+    }
+    let sheet = string(&data["lyrics"]);
+    match string(&data["format"]) {
+      "ttml" => marked(sheet),
+      "lrc" => Ok(timed(sheet)),
+      "plain" => Ok(untimed(sheet)),
+      _ => Err("unknown Unison format".into()),
+    }
+  }
+
+  async fn red(&self) -> Result<Vec<Line>> {
+    let duration = self.length.to_string();
+    let query = [
+      ("track", self.title),
+      ("artist", self.artist),
+      ("duration", &duration),
+    ];
+    let reply = self.get("https://lrc.red/api/v1", &query).await?;
+    let results = reply["results"]
+      .as_array()
+      .ok_or("invalid lrc.red response")?;
+    let artist = plain(self.artist);
+    let url = results
+      .iter()
+      .filter(|song| {
+        self.matches(
+          &song["track_name"],
+          song["duration"].as_f64().unwrap_or_default(),
+        ) && string(&song["artist_name"])
+          .split(',')
+          .any(|a| plain(a) == artist)
+      })
+      .find_map(|song| {
+        song["lyricsUrl"]
+          .as_str()
+          .filter(|url| url.starts_with("https://lrc.red/s/"))
+      });
+    let Some(url) = url else {
+      return Ok(Vec::new());
+    };
+    let request = self.http.get(url).timeout(Duration::from_secs(5));
+    marked(&request.send().await?.error_for_status()?.text().await?)
+  }
+
+  async fn qq(&self) -> Result<Vec<Line>> {
+    let duration = self.length.to_string();
+    let mut query = vec![
+      ("s", self.title),
+      ("a", self.artist),
+      ("d", duration.as_str()),
+    ];
+    if !self.song.album.is_empty() {
+      query.push(("al", &self.song.album));
+    }
+    let reply = self
+      .get("https://api.betterlyrics.org/qq/getLyrics", &query)
+      .await;
+    let reply = match reply {
+      Err(e) if e.status() == Some(StatusCode::NOT_FOUND) => return Ok(Vec::new()),
+      other => other?,
+    };
+    let xml = roxmltree::Document::parse(string(&reply["lyrics"]))?;
+    let body = xml
+      .descendants()
+      .find_map(|n| n.attribute("LyricContent"))
+      .ok_or("missing QRC body")?;
+    // XML attribute normalization replaces literal line breaks with spaces.
+    Ok(worded(&body.replace('[', "\n["), Timing::Qrc))
+  }
+
   async fn kugou(&self) -> Result<Vec<Line>> {
     let keyword = format!("{} - {}", self.artist, self.title);
     let length = (self.length * 1000.).to_string();
@@ -363,7 +526,7 @@ impl Find<'_> {
     ZlibDecoder::new(&*packed)
       .take(1_000_000)
       .read_to_string(&mut sheet)?;
-    Ok(worded(&sheet, ['<', '>'], true))
+    Ok(worded(&sheet, Timing::Krc))
   }
 
   async fn netease(&self) -> Result<Vec<Line>> {
@@ -401,7 +564,7 @@ impl Find<'_> {
     if reply["code"] != 200 {
       return Err("NetEase lookup failed".into());
     }
-    Ok(worded(string(&reply["yrc"]["lyric"]), ['(', ')'], false))
+    Ok(worded(string(&reply["yrc"]["lyric"]), Timing::Yrc))
   }
 
   async fn lrclib(&self) -> Result<Vec<Line>> {
@@ -484,7 +647,17 @@ fn rows(value: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// Reads lines such as `[start,length]<start,length,0>word`, whose word times can be relative.
-fn worded(sheet: &str, [open, close]: [char; 2], relative: bool) -> Vec<Line> {
+enum Timing {
+  Krc,
+  Yrc,
+  Qrc,
+}
+
+fn worded(sheet: &str, format: Timing) -> Vec<Line> {
+  let (open, close) = match format {
+    Timing::Krc => ('<', '>'),
+    _ => ('(', ')'),
+  };
   let times = |stamp: &str| {
     let mut parts = stamp.split(',').map(|p| p.parse::<f64>().ok());
     let start = parts.next()?? / 1000.;
@@ -498,20 +671,39 @@ fn worded(sheet: &str, [open, close]: [char; 2], relative: bool) -> Vec<Line> {
     let Some((start, _)) = times(stamp) else {
       continue;
     };
-    let offset = if relative { start } else { 0. };
+    let offset = if matches!(format, Timing::Krc) {
+      start
+    } else {
+      0.
+    };
     let mut words = Vec::<(f64, f64, String)>::new();
-    for piece in body.split(open).skip(1) {
-      let word = piece
-        .split_once(close)
-        .and_then(|(stamp, text)| Some((times(stamp)?, text)));
-      match (word, words.last_mut()) {
-        (Some(((from, to), text)), _) => words.push((from + offset, to + offset, text.into())),
-        // The words can contain the same bracket.
-        (None, Some(last)) => {
-          last.2.push(open);
-          last.2.push_str(piece);
+    if matches!(format, Timing::Qrc) {
+      // QQ puts the absolute timestamp after each word.
+      let mut rest = body;
+      while let Some((piece, tail)) = rest.split_once(close) {
+        let Some((text, stamp)) = piece.rsplit_once(open) else {
+          break;
+        };
+        let Some((from, to)) = times(stamp) else {
+          break;
+        };
+        words.push((from, to, text.into()));
+        rest = tail;
+      }
+    } else {
+      for piece in body.split(open).skip(1) {
+        let word = piece
+          .split_once(close)
+          .and_then(|(stamp, text)| Some((times(stamp)?, text)));
+        match (word, words.last_mut()) {
+          (Some(((from, to), text)), _) => words.push((from + offset, to + offset, text.into())),
+          // The words can contain the same bracket.
+          (None, Some(last)) => {
+            last.2.push(open);
+            last.2.push_str(piece);
+          }
+          _ => {}
         }
-        _ => {}
       }
     }
     let text: String = words.iter().map(|w| w.2.as_str()).collect();

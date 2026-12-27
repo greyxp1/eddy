@@ -341,7 +341,7 @@ fn details(row: &Value) -> Song {
 }
 
 /// Reads "artist • album • length" for songs and "channel • views • length" for videos.
-fn byline(song: &mut Song, value: &Value) {
+pub fn byline(song: &mut Song, value: &Value) {
   let mut groups = vec![Vec::new()];
   for run in value["runs"].as_array().into_iter().flatten() {
     if string(&run["text"]).trim() == "•" {

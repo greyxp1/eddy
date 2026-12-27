@@ -4,11 +4,11 @@ mod room;
 mod web;
 mod youtube;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use lyrics::Line;
+use lyrics::Sheet;
 use music::Song;
 use room::{Person, Room};
 use serde_json::json;
@@ -20,14 +20,11 @@ use serenity::all::{
 };
 use serenity::async_trait;
 use songbird::{SerenityInit, Songbird};
-use tokio::sync::OnceCell;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-/// Lyrics that may still be loading.
-type Sheet = Arc<OnceCell<Vec<Line>>>;
 
 pub struct App {
   http: reqwest::Client,
@@ -36,8 +33,8 @@ pub struct App {
   rooms: Mutex<HashMap<GuildId, Arc<Room>>>,
   /// People whose open player has been matched to them.
   viewers: Mutex<Vec<UserId>>,
-  /// The lyrics of recent songs, which every open player asks for.
-  lyrics: Mutex<VecDeque<(String, Sheet)>>,
+  /// Share in-flight lookups, including the first synced result, across players.
+  lyrics: Mutex<HashMap<String, watch::Receiver<Sheet>>>,
   state: PathBuf,
 }
 
@@ -65,35 +62,26 @@ impl App {
     Some(guild.channels.get(&channel)?.name.clone())
   }
 
-  async fn lyrics(&self, song: &Song) -> Result<Vec<Line>> {
-    let found = {
-      let mut recent = self.lyrics.lock().unwrap();
-      match recent.iter().find(|(id, _)| *id == song.id) {
-        Some((_, found)) => found.clone(),
-        None => {
-          let found = Arc::new(OnceCell::new());
-          recent.push_back((song.id.clone(), found.clone()));
-          if recent.len() > 100 {
-            recent.pop_front();
-          }
-          found
-        }
-      }
-    };
-    // Finding none may only mean that the sources could not be reached.
-    let load = async || {
-      let lines = lyrics::lyrics(&self.http, song).await.map_err(Some)?;
-      if lines.is_empty() {
-        Err(None)
-      } else {
-        Ok(lines)
-      }
-    };
-    match found.get_or_try_init(load).await {
-      Ok(lines) => Ok(lines.clone()),
-      Err(None) => Ok(Vec::new()),
-      Err(Some(error)) => Err(error),
+  fn lyrics(self: &Arc<Self>, song: Song) -> Result<watch::Receiver<Sheet>> {
+    if youtube::video_id(&song.id) != Some(song.id.as_str()) {
+      return Err("Invalid song ID".into());
     }
+    let mut pending = self.lyrics.lock().unwrap();
+    if let Some(rx) = pending.get(&song.id) {
+      return Ok(rx.clone());
+    }
+    let (tx, rx) = watch::channel(Sheet::Loading);
+    pending.insert(song.id.clone(), rx.clone());
+    let app = self.clone();
+    tokio::spawn(async move {
+      let result = lyrics::load(&app.http, &song, &app.state, &tx).await;
+      app.lyrics.lock().unwrap().remove(&song.id);
+      tx.send_replace(match result {
+        Ok(lines) => Sheet::Ready(Arc::new(lines)),
+        Err(_) => Sheet::Failed,
+      });
+    });
+    Ok(rx)
   }
 
   /// Forgets one of the pages someone has open.
