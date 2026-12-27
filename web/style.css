@@ -192,12 +192,14 @@ section:has(li) ~ :is(#later, #earlier) { border-top: 1px solid var(--line); mar
 .latest:empty { display: none; }
 #call { display: none; align-items: center; gap: 10px; padding: 14px 8px 0; color: var(--dim); }
 .bar { display: flex; align-items: baseline; gap: 4px; }
+#next .bar { flex-wrap: wrap; }
+#count:not(:empty) { order: 1; width: 100%; padding-left: 8px; }
 .rotation { color: var(--accent); font-size: 11px; font-weight: 600; }
 #clear { margin-left: auto; padding: 6px 10px; border-radius: 14px; color: var(--dim); font-size: 13px; }
 #clear:hover { background: var(--hover); color: #fff; }
 .item { position: relative; display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 6px 8px; border-radius: 8px; }
-.item.turn-start { margin-top: 22px; }
-.item.turn-start::before { content: attr(data-turn); position: absolute; left: 8px; top: -20px; color: var(--accent); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+.item.turn-start { margin-top: 22px; overflow-clip-margin: 22px; }
+.item.turn-start::before { content: attr(data-turn); position: absolute; left: 8px; top: -20px; right: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--accent); font-size: 11px; font-weight: 600; letter-spacing: .02em; }
 .item:hover { background: var(--hover); }
 .item .art { width: 40px; height: 40px; }
 .item .cover { flex: none; }

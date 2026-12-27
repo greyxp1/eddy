@@ -526,7 +526,7 @@ function item(entry) {
   };
   const meta = el("div", { className: "meta" }, el("b", { title: entry.title }, entry.title), el("small", {}, ...badge(entry), ...credits(entry)));
   const drop = icon("remove", `Remove ${entry.title}`, () => remove([id], `Removed ${entry.title}`));
-  const owner = entry.by?.name ?? "Autoplay";
+  const owner = entry.by?.name ?? (entry.picked ? "someone" : "Autoplay");
   const node = el("li", { className: "item", title: `Added by ${owner}` }, play, meta, ...added(entry), el("time", {}, entry.length), drop, grip);
   node.dataset.owner = entry.by?.id ?? "autoplay";
   node.dataset.ownerName = owner;
@@ -654,7 +654,7 @@ function renderQueue(glides = true) {
     const owner = node.dataset.owner;
     const startsTurn = owner !== previousOwner;
     node.classList.toggle("turn-start", startsTurn);
-    if (startsTurn) node.dataset.turn = `Next turn · ${node.dataset.ownerName}`;
+    if (startsTurn) node.dataset.turn = `Turn for ${node.dataset.ownerName}`;
     else delete node.dataset.turn;
     previousOwner = owner;
   }
