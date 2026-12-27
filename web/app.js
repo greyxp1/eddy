@@ -530,6 +530,9 @@ function item(entry) {
   const node = el("li", { className: "item", title: `Added by ${owner}` }, play, meta, ...added(entry), el("time", {}, entry.length), drop, grip);
   node.dataset.entry = id;
   grip.onpointerdown = (event) => startDrag(event, node, grip);
+  node.onpointerdown = (event) => {
+    if (event.button === 0 && !event.target.closest("button, a, .link, input")) startDrag(event, node, node);
+  };
   return node;
 }
 
@@ -551,9 +554,9 @@ function playingItem(song) {
   return el("li", { className: "item" }, art(song, 80), meta, ...added(song), bars);
 }
 
-function startDrag(event, node, grip) {
+function startDrag(event, node, handle) {
   event.preventDefault();
-  grip.setPointerCapture(event.pointerId);
+  handle.setPointerCapture(event.pointerId);
   const list = $("queue");
   // Large screens enlarge the page, but not where the pointer says it is.
   const zoom = parseFloat(getComputedStyle(document.body).zoom) || 1;
@@ -594,7 +597,7 @@ function startDrag(event, node, grip) {
     list.scrollBy(0, by);
     settle();
   }, 16);
-  grip.onpointermove = (move) => {
+  handle.onpointermove = (move) => {
     y = move.clientY;
     settle();
   };
@@ -603,7 +606,7 @@ function startDrag(event, node, grip) {
     const entry = Number(node.dataset.entry);
     clearInterval(scroll);
     removeEventListener("keydown", cancel, true);
-    grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+    handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
     dragging = null;
     list.classList.remove("dropping");
     if (drop && before !== undefined && before !== entry) {
@@ -627,8 +630,8 @@ function startDrag(event, node, grip) {
     finish(false)();
   };
   addEventListener("keydown", cancel, true);
-  grip.onpointerup = finish(true);
-  grip.onpointercancel = finish(false);
+  handle.onpointerup = finish(true);
+  handle.onpointercancel = finish(false);
 }
 
 let items = new Map();
@@ -783,8 +786,7 @@ function renderCover(song) {
   const cover = art(song, 544);
   cover.loading = "eager";
   const album = song.album ? [el("p", {}, albumLink(song))] : [];
-  const by = [el("p", { className: "by" }, ...added(song), song.by ? `Added by ${song.by.name}` : song.picked ? "Added by someone" : "Picked by Autoplay")];
-  $("cover").replaceChildren(cover, el("h1", {}, song.title, ...badge(song)), el("p", {}, ...credits(song)), ...album, ...by);
+  $("cover").replaceChildren(cover, el("h1", {}, song.title, ...badge(song)), el("p", {}, ...credits(song)), ...album);
 }
 
 function showLyrics() {
