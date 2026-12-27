@@ -800,16 +800,17 @@ async function loadLyrics({ entry, picked, by, ...song }) {
   try {
     mine.lines = await call("lyrics", { song });
     mine.note = mine.lines.length ? "" : "No lyrics found for this song";
-  } catch {
-    mine.note = "Couldn't load the lyrics";
+  } catch (error) {
+    mine.note = error.message;
     mine.failed = true;
   }
   mine.loading = false;
-  if (mine === lyrics) renderLyrics();
+  if (mine !== lyrics) return;
+  renderLyrics();
   // Has the next song's lyrics ready when it starts.
   const next = state.queue[0] ?? state.upcoming[0];
   if (next) call("lyrics", { song: next }).catch(() => {});
-  if (mine === lyrics && lyrics.timed && $("lyrics").offsetParent) hint("tapped", "Tap a line to play from there");
+  if (lyrics.timed && $("lyrics").offsetParent) hint("tapped", "Tap a line to play from there");
 }
 
 /** Keeps the syllables of a word on one line. Languages without spaces may break anywhere. */
@@ -844,6 +845,7 @@ function renderLyrics() {
   });
   $("lyrics").className = timed ? "timed" : lyrics.loading ? "loading" : lyrics.note ? "none" : "";
   $("lyrics").replaceChildren(...(lyrics.loading ? [7, 5, 9, 6, 8].map((width) => el("i", { style: `width: ${width * 10}%` })) : lyrics.note ? [el("p", { className: "note" }, lyrics.note)] : lines));
+  if (lyrics.failed) $("lyrics").firstElementChild.append(" ", pill("Try again", () => loadLyrics(state.current)));
   $("lyrics").scrollTop = 0;
   $("lyrics").tabIndex = lyrics.lines.length ? 0 : -1;
   $("lyrics").setAttribute("aria-label", timed ? "Lyrics. Arrow keys pick a line and Enter plays from it." : "Lyrics");

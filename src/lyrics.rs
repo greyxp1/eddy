@@ -11,6 +11,7 @@ use flate2::read::ZlibDecoder;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tracing::warn;
 
 use crate::Result;
 use crate::music::{Song, find};
@@ -27,7 +28,47 @@ pub struct Line {
   words: Vec<(f64, f64, String)>,
 }
 
-pub async fn lyrics(http: &Client, song: &Song) -> Vec<Line> {
+pub async fn lyrics(http: &Client, song: &Song) -> Result<Vec<Line>> {
+  let first = lookup(http, song, true).await;
+  if first.as_ref().is_ok_and(|lines| !lines.is_empty()) {
+    return first;
+  }
+  // A romanized title can be unrelated in spelling to its Arabic catalog entry.
+  let page = youtube(http, web("ar"), "videoId", &song.id)
+    .await
+    .map_err(|error| {
+      warn!(song = %song.id, "Arabic metadata lookup failed: {error}");
+      "Couldn't check all lyric sources"
+    })?;
+  let Some(row) = find(&page, "playlistPanelVideoRenderer").filter(|r| r["videoId"] == song.id)
+  else {
+    return first;
+  };
+  let title = string(&row["title"]["runs"][0]["text"]);
+  let by = &row["longBylineText"]["runs"];
+  let artist = string(&by[0]["text"]);
+  if title.is_empty()
+    || artist.is_empty()
+    || !title
+      .chars()
+      .chain(artist.chars())
+      .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c))
+    || (title == song.title && artist == song.artist)
+  {
+    return first;
+  }
+  let localized = Song {
+    title: title.into(),
+    artist: artist.into(),
+    length: song.length.clone(),
+    id: song.id.clone(),
+    ..Song::default()
+  };
+  let lines = lookup(http, &localized, false).await?;
+  if lines.is_empty() { first } else { Ok(lines) }
+}
+
+async fn lookup(http: &Client, song: &Song, original: bool) -> Result<Vec<Line>> {
   let title = clean(&song.title);
   let artist = match song.artists.first() {
     Some(artist) => artist.name.as_str(),
@@ -45,11 +86,37 @@ pub async fn lyrics(http: &Client, song: &Song) -> Vec<Line> {
     find.netease(),
     find.kugou(),
     find.lrclib(),
-    find.youtube()
+    async {
+      if original {
+        find.youtube().await
+      } else {
+        Ok(Vec::new())
+      }
+    }
   );
   // From the best timed to the least.
-  let found = [better, netease, kugou, lrclib, youtube];
-  choose(found.into_iter().filter_map(Result::ok).collect())
+  let mut found = Vec::new();
+  let mut failed = false;
+  for (source, result) in [
+    ("Better Lyrics", better),
+    ("NetEase", netease),
+    ("Kugou", kugou),
+    ("LRCLIB", lrclib),
+    ("YouTube Music", youtube),
+  ] {
+    match result {
+      Ok(lines) => found.push(lines),
+      Err(error) => {
+        failed = true;
+        warn!(source, song = %song.id, "lyrics lookup failed: {error}");
+      }
+    }
+  }
+  let lines = choose(found);
+  if failed && lines.is_empty() {
+    return Err("Couldn't check all lyric sources".into());
+  }
+  Ok(lines)
 }
 
 /// Takes the source most others agree with, preferring words over lines over untimed text.
@@ -129,13 +196,29 @@ struct Find<'a> {
   length: f64,
 }
 
+fn web(language: &str) -> Value {
+  json!({"clientName": "WEB_REMIX", "clientVersion": "1.20261220.01.00", "hl": language})
+}
+
+async fn youtube(http: &Client, client: Value, key: &str, id: &str) -> Result<Value> {
+  let endpoint = if key == "videoId" { "next" } else { "browse" };
+  let body = json!({"context": {"client": client}, key: id});
+  let url = format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+  let request = http.post(url).json(&body).timeout(Duration::from_secs(5));
+  let reply: Value = request.send().await?.error_for_status()?.json().await?;
+  if reply.get("error").is_some() {
+    return Err("YouTube Music request failed".into());
+  }
+  Ok(reply)
+}
+
 impl Find<'_> {
-  async fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<Value> {
+  async fn get(&self, url: &str, query: &[(&str, &str)]) -> reqwest::Result<Value> {
     let request = self.http.get(url).query(query);
     let request = request.timeout(Duration::from_secs(5));
     // NetEase only answers requests that seem to come from its own page.
     let request = request.header("Referer", "https://music.163.com");
-    Ok(request.send().await?.error_for_status()?.json().await?)
+    request.send().await?.error_for_status()?.json().await
   }
 
   /// Another recording's lyrics would drift, so its title and length must match.
@@ -152,54 +235,63 @@ impl Find<'_> {
       let mut query = vec![("s", title), ("a", artist), ("d", length.as_str())];
       query.extend(album.map(|album| ("al", album)));
       let reply = self.get("https://api.betterlyrics.org/getLyrics", &query);
-      marked(string(&reply.await?["ttml"]))
+      let reply = match reply.await {
+        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => return Ok(Vec::new()),
+        other => other?,
+      };
+      if reply.get("error").is_some() {
+        return Err("Better Lyrics request failed".into());
+      }
+      match reply["ttml"].as_str() {
+        Some(sheet) if !sheet.is_empty() => marked(sheet),
+        _ => Ok(Vec::new()),
+      }
     };
+    if self.song.album.is_empty() && names.is_empty() {
+      return load(self.title, self.artist, None).await;
+    }
     let album = Some(self.song.album.as_str());
     let (short, full, loose) = tokio::join!(
       load(self.title, self.artist, album),
       load(&self.song.title, &names, album),
       load(self.title, self.artist, None)
     );
-    let mut found: Vec<_> = [short, full, loose]
-      .into_iter()
-      .filter_map(Result::ok)
-      .collect();
-    let worded = found
-      .iter()
-      .position(|l| l.iter().any(|l| !l.words.is_empty()));
-    if found.is_empty() {
-      return Err("no match".into());
+    let mut best = Vec::new();
+    let mut failure = None;
+    for result in [short, full, loose] {
+      match result {
+        Ok(lines) if lines.iter().any(|line| !line.words.is_empty()) => return Ok(lines),
+        Ok(lines) if best.is_empty() => best = lines,
+        Err(error) => failure = Some(error),
+        _ => {}
+      }
     }
-    Ok(found.swap_remove(worded.unwrap_or_default()))
+    if best.is_empty()
+      && let Some(error) = failure
+    {
+      return Err(error);
+    }
+    Ok(best)
   }
 
   /// Timed for this very recording, though loosely, and only told to the phone app.
   async fn youtube(&self) -> Result<Vec<Line>> {
-    let load = async |endpoint: &str, client: Value, key: &str, id: &str| -> Result<Value> {
-      let body = json!({"context": {"client": client}, key: id});
-      let url = format!("https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
-      let request = self
-        .http
-        .post(url)
-        .json(&body)
-        .timeout(Duration::from_secs(5));
-      Ok(request.send().await?.error_for_status()?.json().await?)
-    };
-    let web = json!({"clientName": "WEB_REMIX", "clientVersion": "1.20261220.01.00", "hl": "en"});
     let phone = json!({"clientName": "ANDROID_MUSIC", "clientVersion": "7.21.50", "androidSdkVersion": 34, "hl": "en"});
-    let page = load("next", web.clone(), "videoId", &self.song.id)
+    let page = youtube(self.http, web("en"), "videoId", &self.song.id)
       .await?
       .to_string();
-    let id = page
-      .split('"')
-      .find(|part| part.starts_with("MPLY"))
-      .ok_or("no lyrics")?;
+    let Some(id) = page.split('"').find(|part| part.starts_with("MPLY")) else {
+      return Ok(Vec::new());
+    };
     let (timed, text) = tokio::join!(
-      load("browse", phone, "browseId", id),
-      load("browse", web, "browseId", id)
+      youtube(self.http, phone, "browseId", id),
+      youtube(self.http, web("en"), "browseId", id)
     );
-    let timed = timed.unwrap_or_default();
-    let lines = rows(find(&timed, "timedLyricsData").unwrap_or_default()).filter_map(|line| {
+    let data = timed
+      .as_ref()
+      .ok()
+      .and_then(|page| find(page, "timedLyricsData"));
+    let lines = rows(data.unwrap_or_default()).filter_map(|line| {
       let start: f64 = string(&line["cueRange"]["startTimeMilliseconds"])
         .parse()
         .ok()?;
@@ -214,8 +306,12 @@ impl Find<'_> {
       return Ok(lines);
     }
     let text = text?;
-    let shelf = find(&text, "musicDescriptionShelfRenderer").ok_or("no lyrics")?;
-    Ok(untimed(string(&shelf["description"]["runs"][0]["text"])))
+    let shelf = find(&text, "musicDescriptionShelfRenderer").unwrap_or_default();
+    let lines = untimed(string(&shelf["description"]["runs"][0]["text"]).trim());
+    if lines.is_empty() {
+      timed?;
+    }
+    Ok(lines)
   }
 
   async fn kugou(&self) -> Result<Vec<Line>> {
@@ -229,11 +325,16 @@ impl Find<'_> {
       ("client", "pc"),
     ];
     let reply = self.get("https://lyrics.kugou.com/search", &query).await?;
+    if !reply["candidates"].is_array() && reply["status"] != 0 {
+      return Err("Kugou search failed".into());
+    }
     let song = rows(&reply["candidates"]).find(|song| {
       let length = song["duration"].as_f64().unwrap_or_default() / 1000.;
       song["krctype"] == 2 && self.matches(&song["song"], length)
     });
-    let song = song.ok_or("no match")?;
+    let Some(song) = song else {
+      return Ok(Vec::new());
+    };
     let id = song["id"].to_string();
     let query = [
       ("id", id.trim_matches('"')),
@@ -263,12 +364,18 @@ impl Find<'_> {
     let reply = self
       .get("https://music.163.com/api/search/get", &query)
       .await?;
+    if reply["code"] != 200 {
+      return Err("NetEase search failed".into());
+    }
     let song = rows(&reply["result"]["songs"]).find(|song| {
       let length = song["duration"].as_f64().unwrap_or_default() / 1000.;
       let mut artists = rows(&song["artists"]).map(|a| plain(string(&a["name"])));
       self.matches(&song["name"], length) && artists.any(|a| a == plain(self.artist))
     });
-    let id = song.ok_or("no match")?["id"].to_string();
+    let Some(song) = song else {
+      return Ok(Vec::new());
+    };
+    let id = song["id"].to_string();
     let query = [
       ("id", id.as_str()),
       ("cp", "false"),
@@ -283,18 +390,25 @@ impl Find<'_> {
     let reply = self
       .get("https://music.163.com/api/song/lyric/v1", &query)
       .await?;
+    if reply["code"] != 200 {
+      return Err("NetEase lookup failed".into());
+    }
     Ok(worded(string(&reply["yrc"]["lyric"]), ['(', ')'], false))
   }
 
   async fn lrclib(&self) -> Result<Vec<Line>> {
     let query = [("track_name", self.title), ("artist_name", self.artist)];
     let reply = self.get("https://lrclib.net/api/search", &query).await?;
-    let songs = rows(&reply).filter(|song| {
-      self.matches(
-        &song["trackName"],
-        song["duration"].as_f64().unwrap_or_default(),
-      )
-    });
+    let songs = reply
+      .as_array()
+      .ok_or("invalid LRCLIB response")?
+      .iter()
+      .filter(|song| {
+        self.matches(
+          &song["trackName"],
+          song["duration"].as_f64().unwrap_or_default(),
+        )
+      });
     let songs: Vec<_> = songs.collect();
     let mut timed = songs
       .iter()
@@ -442,5 +556,14 @@ fn clean(title: &str) -> String {
 
 fn plain(title: &str) -> String {
   let letters = title.chars().filter(|c| c.is_alphanumeric());
-  letters.flat_map(char::to_lowercase).collect()
+  letters
+    .filter_map(|c| match c {
+      'ـ' | '\u{064b}'..='\u{065f}' | '\u{0670}' => None,
+      'أ' | 'إ' | 'آ' | 'ٱ' => Some('ا'),
+      'ى' | 'ی' => Some('ي'),
+      'ک' => Some('ك'),
+      _ => Some(c),
+    })
+    .flat_map(char::to_lowercase)
+    .collect()
 }

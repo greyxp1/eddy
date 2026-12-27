@@ -65,7 +65,7 @@ impl App {
     Some(guild.channels.get(&channel)?.name.clone())
   }
 
-  async fn lyrics(&self, song: &Song) -> Vec<Line> {
+  async fn lyrics(&self, song: &Song) -> Result<Vec<Line>> {
     let found = {
       let mut recent = self.lyrics.lock().unwrap();
       match recent.iter().find(|(id, _)| *id == song.id) {
@@ -82,14 +82,18 @@ impl App {
     };
     // Finding none may only mean that the sources could not be reached.
     let load = async || {
-      let lines = lyrics::lyrics(&self.http, song).await;
-      if lines.is_empty() { Err(()) } else { Ok(lines) }
+      let lines = lyrics::lyrics(&self.http, song).await.map_err(Some)?;
+      if lines.is_empty() {
+        Err(None)
+      } else {
+        Ok(lines)
+      }
     };
-    found
-      .get_or_try_init(load)
-      .await
-      .cloned()
-      .unwrap_or_default()
+    match found.get_or_try_init(load).await {
+      Ok(lines) => Ok(lines.clone()),
+      Err(None) => Ok(Vec::new()),
+      Err(Some(error)) => Err(error),
+    }
   }
 
   /// Forgets one of the pages someone has open.
