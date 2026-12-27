@@ -409,7 +409,14 @@ impl Find<'_> {
       )
       .await;
     let reply = match reply {
-      Err(e) if e.status() == Some(StatusCode::NOT_FOUND) => return Ok(Vec::new()),
+      Err(e)
+        if matches!(
+          e.status(),
+          Some(StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND)
+        ) =>
+      {
+        return Ok(Vec::new());
+      }
       other => other?,
     };
     let data = &reply["data"];
@@ -473,7 +480,14 @@ impl Find<'_> {
       .get("https://api.betterlyrics.org/qq/getLyrics", &query)
       .await;
     let reply = match reply {
-      Err(e) if e.status() == Some(StatusCode::NOT_FOUND) => return Ok(Vec::new()),
+      Err(e)
+        if matches!(
+          e.status(),
+          Some(StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND)
+        ) =>
+      {
+        return Ok(Vec::new());
+      }
       other => other?,
     };
     let xml = roxmltree::Document::parse(string(&reply["lyrics"]))?;
