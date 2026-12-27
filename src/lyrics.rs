@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use flate2::read::ZlibDecoder;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -236,7 +236,15 @@ impl Find<'_> {
       query.extend(album.map(|album| ("al", album)));
       let reply = self.get("https://api.betterlyrics.org/getLyrics", &query);
       let reply = match reply.await {
-        Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => return Ok(Vec::new()),
+        // Without an API key, Better Lyrics returns 401 for an uncached song.
+        Err(e)
+          if matches!(
+            e.status(),
+            Some(StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND)
+          ) =>
+        {
+          return Ok(Vec::new());
+        }
         other => other?,
       };
       if reply.get("error").is_some() {
