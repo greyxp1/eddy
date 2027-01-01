@@ -46,7 +46,7 @@ fn cached(file: &Path) -> Option<Vec<Line>> {
   } else {
     1
   };
-  (!lines.is_empty() && age < Duration::from_secs(days * 86400)).then_some(lines)
+  (age < Duration::from_secs(days * 86400)).then_some(lines)
 }
 
 fn save(file: &Path, lines: &[Line]) -> crate::Result<()> {
@@ -79,9 +79,6 @@ pub async fn load(
     return Ok(lines);
   }
   let lines = lyrics(http, song, tx).await?;
-  if lines.is_empty() {
-    return Ok(lines);
-  }
   Ok(
     tokio::task::spawn_blocking(move || {
       if let Err(error) = save(&file, &lines) {
