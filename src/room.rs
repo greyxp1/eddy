@@ -28,6 +28,9 @@ const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
 /// Keeps the queue small enough to send to every open player.
 const QUEUE: usize = 1000;
+/// How many seconds a paused song stays in the call. Songbird keeps numbering packets that it does
+/// not send, and listeners may hear nothing for a while after a large jump.
+const PARK: u32 = 30;
 const GONE: &str = "That song is no longer in the queue";
 const LATE: &str = "Too late to undo";
 const RECENT: usize = 24;
@@ -148,6 +151,8 @@ struct State {
   failures: u32,
   /// The current song failed for a reason that affects every song, so resuming tries it again.
   blocked: bool,
+  /// The current song was taken out of the call during a long pause.
+  parked: bool,
   error: Option<String>,
 }
 
@@ -397,6 +402,20 @@ impl State {
     }
   }
 
+  /// Takes a paused song out of the call, keeping its position.
+  fn park(&mut self) {
+    self.generation += 1;
+    self.parked = true;
+    if let Some(handle) = self.handle.take() {
+      let _ = handle.stop();
+    }
+  }
+
+  /// Whether a parked song should be put back into the call now.
+  fn unpark(&mut self) -> bool {
+    !self.paused && !self.alone && std::mem::take(&mut self.parked)
+  }
+
   /// Notes the current song and what is about to play instead, for going back.
   fn leave(&mut self, next: Option<Taken>) {
     let position = self.position();
@@ -430,6 +449,7 @@ impl State {
   fn end_current(&mut self) {
     self.generation += 1;
     self.blocked = false;
+    self.parked = false;
     self.offset = Duration::ZERO;
     self.since = None;
     if let Some(handle) = self.handle.take() {
@@ -522,7 +542,9 @@ impl Room {
       "paused": state.paused,
       "paused_by": state.paused_by,
       "alone": state.alone,
-      "loading": state.saved.current.is_some() && state.handle.is_none() && !state.blocked,
+      "loading": state.saved.current.is_some()
+        && state.handle.is_none()
+        && !(state.blocked || state.parked),
       "error": state.error,
       "off": state.off,
     });
@@ -648,7 +670,11 @@ impl Room {
     }
     state.alone = alone;
     state.apply();
+    let unparked = state.unpark().then_some(state.generation);
     drop(state);
+    if let Some(generation) = unparked {
+      tokio::spawn(self.clone().start(generation));
+    }
     self.changed();
     if alone {
       let room = self.clone();
@@ -738,7 +764,7 @@ impl Room {
         state.paused_by = by;
         state.apply();
       }
-      let retry = std::mem::take(&mut state.blocked);
+      let retry = std::mem::take(&mut state.blocked) | state.unpark();
       if retry {
         state.error = None;
       }
@@ -1170,15 +1196,24 @@ impl Room {
   /// Follows the audio that was really sent, which starts late and can stall, so that the lyrics
   /// stay in step with it.
   async fn keep_time(&self, generation: u64) {
+    let mut paused = 0;
     loop {
       tokio::time::sleep(Duration::from_secs(1)).await;
       let (handle, since) = {
-        let state = self.state();
-        match &state.handle {
-          Some(handle) if state.generation == generation => (handle.clone(), state.since),
-          _ => return,
+        let mut state = self.state();
+        if state.generation != generation {
+          return;
         }
+        paused = if state.since.is_none() { paused + 1 } else { 0 };
+        if paused == PARK {
+          return state.park();
+        }
+        let Some(handle) = &state.handle else { return };
+        (handle.clone(), state.since)
       };
+      if since.is_none() {
+        continue;
+      }
       let Ok(info) = handle.get_info().await else {
         return;
       };
@@ -1186,7 +1221,6 @@ impl Room {
       // Someone may have paused or moved it meanwhile.
       if state.generation != generation
         || state.since != since
-        || since.is_none()
         || info.ready != ReadyState::Playable
       {
         continue;
