@@ -175,7 +175,7 @@ main { grid-area: main; display: flex; flex-direction: column; min-height: 0; }
 #lyrics.timed { padding-top: calc((var(--height)) * .3); }
 
 #queue { grid-area: queue; overflow-y: auto; margin-right: 12px; padding: 0 12px 16px; border: 1px solid var(--line); border-radius: 16px; background: #0000004d; }
-#queue section:not(:has(li)) { display: none; }
+#queue section:not(:has(li, #filter button)) { display: none; }
 body:not(:has(#queue li)) { grid-template-columns: minmax(0, 1fr) 0; }
 body:not(:has(#queue li)) #queue { visibility: hidden; border: 0; margin: 0; padding: 0; }
 body:not(:has(#queue li)) .hero { flex-direction: column; justify-content: center; min-height: 100%; margin-inline: auto; text-align: center; }
@@ -192,6 +192,11 @@ section:has(li) ~ :is(#later, #earlier) { border-top: 1px solid var(--line); mar
 .bar { display: flex; align-items: baseline; gap: 4px; }
 #clear { margin-left: auto; padding: 6px 10px; border-radius: 14px; color: var(--dim); font-size: 13px; }
 #clear:hover { background: var(--hover); color: #fff; }
+#filter { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 8px 8px; }
+#filter:empty { display: none; }
+#filter button { display: flex; align-items: center; gap: 6px; max-width: 100%; min-height: 30px; padding: 4px 10px; border-radius: 8px; background: var(--hover); font-size: 13px; overflow-wrap: anywhere; text-align: start; }
+#filter button:hover { background: #ffffff2b; }
+#filter button[aria-pressed="true"] { background: #fff; color: #030303; }
 .item { position: relative; display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 6px 8px; border-radius: 8px; }
 .item:hover { background: var(--hover); }
 .item .art { width: 40px; height: 40px; }
@@ -336,6 +341,7 @@ body:not(.idle) :is(#now .art, #now b) { cursor: pointer; }
   .item .icon { width: 44px; height: 44px; }
   .item time { display: none; }
   #clear { padding: 12px; }
+  #filter button { min-height: 44px; }
   #now { height: 48px; }
   #now .art { width: 48px; height: 48px; }
   #heading:not(:empty) { flex-wrap: wrap; gap: 12px; }

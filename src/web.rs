@@ -147,6 +147,9 @@ enum Request {
   Remove {
     entries: Vec<u64>,
   },
+  Filter {
+    only: Option<UserId>,
+  },
   Restore {
     entries: Vec<u64>,
   },
@@ -439,6 +442,17 @@ async fn handle(
         (_, count) => format!("removed {count} songs"),
       };
       tell(done, entries).await;
+    }
+    Request::Filter { only } => {
+      let done = match room.filter(only) {
+        None => return Ok(Value::Null),
+        Some(None) => "is playing everyone's songs".into(),
+        Some(Some(other)) if person().await.is_some_and(|by| by.id == other.id) => {
+          "is playing only their own songs".into()
+        }
+        Some(Some(other)) => format!("is playing only {}'s songs", other.name),
+      };
+      tell(done, vec![]).await;
     }
     Request::Restore { entries } => room.restore(&entries),
     Request::Move { entry, before } => {

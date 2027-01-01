@@ -17,6 +17,8 @@ const FACES = 5;
 const LIMIT = 1000;
 
 let state = { queue: [], upcoming: [], recent: [], people: [], position: 0 };
+// Everyone's songs, while the state only holds the ones that will play.
+let queued = [];
 let received = 0;
 let dragging = null;
 let seeking = false;
@@ -681,7 +683,23 @@ $("queue").onscroll = () => {
   renderQueue();
 };
 
-$("clear").onclick = () => remove(state.queue.map((entry) => entry.entry), "Cleared the queue");
+$("clear").onclick = () => {
+  const person = state.only && queued.find(({ by }) => by?.id === state.only)?.by;
+  remove(state.queue.map((entry) => entry.entry), person ? `Cleared ${person.name}'s songs` : "Cleared the queue");
+};
+
+/** Offers to play only one person's songs once several people have some waiting. */
+function renderFilter() {
+  const people = new Map(queued.filter(({ by }) => by).map(({ by }) => [by.id, by]));
+  const choice = (only, ...content) => {
+    const node = el("button", { type: "button" }, ...content);
+    node.setAttribute("aria-pressed", only === state.only);
+    node.onclick = () => act("filter", { only });
+    return node;
+  };
+  const choices = [...people.values()].map((person) => choice(person.id, face(person, ""), person.name));
+  $("filter").replaceChildren(...(state.only || people.size > 1 ? [choice(null, "Everyone"), ...choices] : []));
+}
 
 $("showqueue").onclick = () => showQueue(!document.body.classList.contains("queue"));
 
@@ -1210,15 +1228,21 @@ function connect() {
       return message.error ? reject(new Error(message.error)) : resolve(message.result);
     }
     if (message.known) remember("known", message.known);
-    const { error } = state;
+    const { error, only } = state;
     // The queue only comes along when it has changed.
     state = { ...state, ...message };
+    queued = message.queue ?? queued;
+    const listed = message.queue || state.only !== only;
+    if (listed) state.queue = queued.filter(({ picked, by }) => !state.only || !picked || by?.id === state.only);
     received = performance.now();
     document.body.classList.remove("offline", "connecting");
     document.querySelector("header").inert = false;
     if (state.error && state.error !== error) fail(state.error);
     renderPlayer();
-    if (message.queue) renderQueue();
+    if (listed) {
+      renderFilter();
+      renderQueue();
+    }
     markQueued();
   };
 }
