@@ -802,7 +802,8 @@ const DELAY = 0.2;
 
 let lyrics = { lines: [] };
 let line = null;
-let browsed = 0;
+// Set while someone is reading elsewhere in the lyrics.
+let browsing = null;
 
 function renderCover(song) {
   if ($("cover").song === song.entry) return;
@@ -859,7 +860,7 @@ function spelled(words) {
 
 function renderLyrics() {
   line = null;
-  browsed = 0;
+  stopBrowsing();
   const timed = (lyrics.timed = lyrics.lines.some((l) => l.start !== null));
   const lines = lyrics.lines.map(({ start, text, words }) => {
     const node = el("p", { className: start === null ? "" : "timed", dir: "auto" }, ...(words.length ? spelled(words) : [text || "\u00a0"]));
@@ -869,6 +870,7 @@ function renderLyrics() {
       node.title = "Play from here for everyone";
       node.onclick = () => {
         const [from, { entry }] = [position(), state.current];
+        stopBrowsing();
         seek(start);
         toast(`Moved to ${clock(start)}`, "Undo", () => state.current?.entry === entry && seek(from));
       };
@@ -884,10 +886,30 @@ function renderLyrics() {
   follow();
 }
 
-// Reading ahead pauses the automatic scrolling for a moment.
-$("lyrics").onwheel = $("lyrics").ontouchmove = () => (browsed = performance.now());
+function stopBrowsing() {
+  clearTimeout(browsing);
+  browsing = null;
+}
+
+/** Pauses the automatic scrolling until someone has stopped reading ahead for a moment. */
+function browse() {
+  clearTimeout(browsing);
+  browsing = setTimeout(() => {
+    browsing = null;
+    if (state.running) center();
+  }, 5000);
+}
+
+/** Brings the line being sung into the middle, unless someone is reading elsewhere. */
+function center() {
+  if (!line || browsing) return;
+  const top = line.offsetTop - ($("lyrics").clientHeight - line.offsetHeight) / 2;
+  $("lyrics").scrollTo({ top, behavior: calm.matches ? "instant" : "smooth" });
+}
+
+$("lyrics").onwheel = $("lyrics").ontouchmove = browse;
 $("lyrics").onkeydown = (event) => {
-  if (["PageUp", "PageDown", "Home", "End"].includes(event.key)) browsed = performance.now();
+  if (["PageUp", "PageDown", "Home", "End"].includes(event.key)) browse();
   if (["Enter", " "].includes(event.key) && event.target !== $("lyrics")) {
     event.preventDefault();
     return event.target.click();
@@ -895,7 +917,7 @@ $("lyrics").onkeydown = (event) => {
   const step = { ArrowUp: "previousElementSibling", ArrowDown: "nextElementSibling" }[event.key];
   if (!step || !lyrics.timed) return;
   event.preventDefault();
-  browsed = performance.now();
+  browse();
   const from = event.target === $("lyrics") ? line : event.target;
   let next = from ? from[step] : $("lyrics").firstElementChild;
   while (next && !next.matches(".timed")) next = next[step];
@@ -955,10 +977,7 @@ function followLyrics() {
     node?.classList.add("sung");
     line = node;
     if (node) light(node, lyrics.lines[index].words);
-    if (node && !(browsed && performance.now() - browsed < 10000) && !document.activeElement.matches(".timed")) {
-      const top = node.offsetTop - ($("lyrics").clientHeight - node.offsetHeight) / 2;
-      $("lyrics").scrollTo({ top, behavior: calm.matches ? "instant" : "smooth" });
-    }
+    center();
   }
   for (const move of node?.lights ?? []) {
     const at = (now - move.start) * 1000;
