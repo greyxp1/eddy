@@ -179,7 +179,7 @@ function call(type, details, preview) {
 /** Runs a call whose only outcome worth showing is a failure. */
 const act = (type, details) => call(type, details).catch((error) => fail(error.message));
 
-async function add(songs, next = false) {
+async function add(songs, next = false, skipped = 0) {
   const queued = next && songs.length === 1 && state.queue.find((entry) => entry.id === songs[0].id);
   if (queued) {
     await act("move", { entry: queued.entry, before: state.queue[0].entry });
@@ -187,9 +187,10 @@ async function add(songs, next = false) {
   }
   try {
     const { entries, started } = await call("add", { songs, next });
-    const name = entries.length > 1 ? `${entries.length} songs${state.shuffle ? ", shuffled" : ""}` : songs[0].title;
-    if (started) return toast(`Playing ${name}`);
-    toast(next ? `Playing next: ${name}` : `Added ${name}`, "Undo", () => act("remove", { entries }));
+    const name = entries.length > 1 ? `${entries.length} ${state.shuffle ? "shuffled " : ""}songs` : songs[0].title;
+    const rest = skipped ? `, skipped ${skipped} already in the queue` : "";
+    if (started) return toast(`Playing ${name}${rest}`);
+    toast(next ? `Playing next: ${name}` : `Added ${name}${rest}`, "Undo", () => act("remove", { entries }));
   } catch (error) {
     fail(error.message);
   }
@@ -248,6 +249,14 @@ function addOnce(song) {
   toast(`${song.title} is ${playing ? "playing now" : "already in the queue"}`, "Add again", () => add([song]));
 }
 
+/** Queues the songs that nobody has playing or waiting yet. */
+function addMissing(songs) {
+  const known = new Set([state.current, ...queued].map((song) => song?.id));
+  const missing = songs.filter(({ id }) => !known.has(id) && known.add(id));
+  if (missing.length) return add(missing, false, songs.length - missing.length);
+  toast(`All ${songs.length} songs are already in the queue`, "Add again", () => add(songs));
+}
+
 /** Queues everything on a page, including songs that have not been loaded yet. */
 async function addAll(target) {
   target.adding = true;
@@ -256,7 +265,7 @@ async function addAll(target) {
   while (target.next && target.songs.length < LIMIT && !target.failed) await (target.loading || load(target, target.next));
   const songs = target.songs.slice(0, LIMIT);
   if (target.failed) fail("Couldn't load the whole playlist, try again");
-  else await add(songs);
+  else await addMissing(songs);
   target.adding = false;
   if (target === view()) render();
 }
@@ -724,7 +733,7 @@ function renderStart() {
   started = shows;
   const pills = [];
   if (called && (queued || state.upcoming.length)) pills.push(pill(queued ? "Play queue" : "Start Autoplay", () => act("toggle", { paused: false })));
-  if (called && recent.length > 1) pills.push(pill("Shuffle recent", () => add(shuffled(recent)), { title: "Play your recent songs in random order" }));
+  if (called && recent.length > 1) pills.push(pill("Shuffle recent", () => addMissing(shuffled(recent)), { title: "Play your recent songs in random order" }));
   const ideas = IDEAS.map((idea) => pill(idea, () => {
     $("query").value = idea;
     search(idea, "playlists");
