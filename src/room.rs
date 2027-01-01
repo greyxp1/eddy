@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use serenity::all::{ChannelId, GuildId, Member, UserId};
 use serenity::async_trait;
 use serenity::futures::future::join_all;
+use songbird::driver::Bitrate;
 use songbird::events::context_data::DisconnectReason;
 use songbird::input::Input;
 use songbird::tracks::{ReadyState, Track, TrackHandle};
@@ -29,6 +30,8 @@ const QUEUE: usize = 1000;
 const GONE: &str = "That song is no longer in the queue";
 const LATE: &str = "Too late to undo";
 const RECENT: usize = 24;
+/// As loud as Discord's own slider makes the original at 50%, which leaves room to turn it up.
+const VOLUME: f32 = 0.056;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Person {
@@ -469,6 +472,7 @@ impl Room {
     let channel = channel.ok_or("Join a voice channel first")?;
     let call = self.voice.join(self.guild, channel).await?;
     let mut call = call.lock().await;
+    call.set_bitrate(Bitrate::Bits(256_000));
     call.remove_all_global_events();
     for event in [
       CoreEvent::DriverConnect,
@@ -893,8 +897,7 @@ impl Room {
         if state.generation != generation {
           return;
         }
-        // Songbird forwards the original Opus packets while the volume stays untouched.
-        let track = Track::from(Input::from(audio.clone()));
+        let track = Track::from(Input::from(audio.clone())).volume(VOLUME);
         let handle = call.play(track.pause());
         for event in [TrackEvent::End, TrackEvent::Error] {
           let ended = Ended {
