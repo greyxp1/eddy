@@ -833,16 +833,19 @@ fn worded(sheet: &str, format: Timing) -> Vec<Line> {
     let mut words = Vec::<(f64, f64, String)>::new();
     if matches!(format, Timing::Qrc) {
       // QQ puts the absolute timestamp after each word.
-      let mut rest = body;
-      while let Some((piece, tail)) = rest.split_once(close) {
-        let Some((text, stamp)) = piece.rsplit_once(open) else {
-          break;
-        };
-        let Some((from, to)) = times(stamp) else {
-          break;
-        };
-        words.push((from, to, text.into()));
-        rest = tail;
+      let mut text = String::new();
+      for piece in body.split_inclusive(close) {
+        let word = piece
+          .strip_suffix(close)
+          .and_then(|piece| piece.rsplit_once(open))
+          .and_then(|(word, stamp)| Some((word, times(stamp)?)));
+        if let Some((word, (from, to))) = word {
+          text.push_str(word);
+          words.push((from, to, std::mem::take(&mut text)));
+        } else {
+          // The words can contain the same bracket.
+          text.push_str(piece);
+        }
       }
     } else {
       for piece in body.split(open).skip(1) {
