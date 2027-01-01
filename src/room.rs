@@ -107,7 +107,7 @@ struct Taken {
   at: usize,
 }
 
-type Download = Arc<OnceCell<Arc<[u8]>>>;
+type Download = Arc<OnceCell<youtube::Audio>>;
 
 #[derive(Default)]
 struct State {
@@ -973,7 +973,7 @@ impl Room {
         if state.generation != generation {
           return;
         }
-        let track = Track::from(Input::from(audio.clone())).volume(VOLUME);
+        let track = Track::from(Input::from(audio.data.clone())).volume(VOLUME * audio.gain);
         let handle = call.play(track.pause());
         for event in [TrackEvent::End, TrackEvent::Error] {
           let ended = Ended {

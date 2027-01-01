@@ -10,10 +10,19 @@ use crate::Result;
 // This client is served direct WebM Opus URLs.
 const AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const CHUNK: usize = 4 * 1024 * 1024;
+/// How far modern masters usually are above YouTube's loudness target, in decibels.
+const TYPICAL: f64 = 5.;
 
 struct Source {
   url: String,
   size: usize,
+  gain: f32,
+}
+
+pub struct Audio {
+  pub data: Arc<[u8]>,
+  /// Brings the song to the same loudness as others.
+  pub gain: f32,
 }
 
 #[derive(Debug)]
@@ -46,16 +55,20 @@ pub fn video_id(link: &str) -> Option<&str> {
 }
 
 /// Downloads the whole track, since Songbird treats a read error as the end of the song.
-pub async fn download(http: &Client, id: &str) -> Result<Arc<[u8]>> {
+pub async fn download(http: &Client, id: &str) -> Result<Audio> {
   let mut tries = 0;
   loop {
     tries += 1;
     let audio = async {
       let source = resolve(http, id).await?;
-      fetch(http, &source).await
+      let data = fetch(http, &source).await?.into();
+      Ok::<_, crate::Error>(Audio {
+        data,
+        gain: source.gain,
+      })
     };
     match audio.await {
-      Ok(audio) => return Ok(audio.into()),
+      Ok(audio) => return Ok(audio),
       Err(e) if e.is::<Refused>() => return Err(e),
       // Some URLs are refused after the first chunk, which a newly resolved one fixes.
       Err(e) if tries < 6 => warn!("download attempt {tries} for {id} failed: {e}"),
@@ -157,9 +170,15 @@ async fn resolve(http: &Client, id: &str) -> Result<Source> {
       reason: "no direct Opus audio available".into(),
       all: false,
     })?;
+  let config = &reply["playerConfig"]["audioConfig"];
+  let loudness = [&format["loudnessDb"], &config["loudnessDb"]]
+    .into_iter()
+    .find_map(|db| db.as_f64().filter(|db| *db != 0.))
+    .unwrap_or(TYPICAL);
   Ok(Source {
     url: string(&format["url"]).into(),
     size: string(&format["contentLength"]).parse()?,
+    gain: 10f64.powf((TYPICAL - loudness) / 20.).clamp(0.25, 4.) as f32,
   })
 }
 
