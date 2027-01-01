@@ -89,6 +89,9 @@ pub struct Notice {
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
   history: VecDeque<Entry>,
+  /// Saved so that a restart does not lose it.
+  #[serde(default)]
+  current: Option<Entry>,
   queue: Vec<Entry>,
   /// Who turned shuffle off.
   #[serde(default)]
@@ -119,7 +122,6 @@ type Download = Arc<OnceCell<youtube::Audio>>;
 #[derive(Default)]
 struct State {
   saved: Saved,
-  current: Option<Entry>,
   upcoming: Vec<Entry>,
   /// Whose songs wait while the others' play.
   off: HashSet<UserId>,
@@ -272,7 +274,7 @@ impl State {
     };
     let queue = &mut self.saved.queue;
     // Songs left waiting should not play in place of the one just chosen.
-    let (mut at, last) = match &self.current {
+    let (mut at, last) = match &self.saved.current {
       None => (0, queue.first().map(Entry::owner)),
       Some(current) => match queue.iter().rposition(|e| e.owner() == owner) {
         Some(last) => (last + 1, Some(owner)),
@@ -328,7 +330,38 @@ impl State {
   /// never play.
   fn settle(&mut self) {
     if !self.saved.queue.iter().any(|e| self.plays(e)) {
+      self.welcome();
+    }
+  }
+
+  /// Turns everyone back on.
+  fn welcome(&mut self) {
+    if !self.off.is_empty() {
       self.off.clear();
+      self.even();
+    }
+  }
+
+  /// Has everyone take turns again, since those who kept playing have used up their next ones.
+  fn even(&mut self) {
+    let queue = std::mem::take(&mut self.saved.queue);
+    let (first, rest): (Vec<_>, Vec<_>) = queue.into_iter().partition(|e| e.first);
+    let last = first.last().or(self.saved.current.as_ref());
+    let last = last.or(self.saved.history.back()).map(Entry::owner);
+    let mut turns: Vec<(_, VecDeque<_>)> = Vec::new();
+    for entry in rest {
+      let owner = entry.owner();
+      match turns.iter_mut().find(|(other, _)| *other == owner) {
+        Some((_, songs)) => songs.push_back(entry),
+        None => turns.push((owner, [entry].into())),
+      }
+    }
+    // Whoever played last lets the others go first.
+    turns.sort_by_key(|(owner, _)| Some(*owner) == last);
+    self.saved.queue = first;
+    while turns.iter().any(|(_, songs)| !songs.is_empty()) {
+      let round = turns.iter_mut().filter_map(|(_, songs)| songs.pop_front());
+      self.saved.queue.extend(round);
     }
   }
 
@@ -341,8 +374,8 @@ impl State {
 
   /// Turns someone back on when they queue a song.
   fn admit(&mut self, by: Option<&Person>) {
-    if let Some(person) = by {
-      self.off.remove(&person.id);
+    if by.is_some_and(|person| self.off.remove(&person.id)) {
+      self.even();
     }
   }
 
@@ -367,7 +400,7 @@ impl State {
   /// Notes the current song and what is about to play instead, for going back.
   fn leave(&mut self, next: Option<Taken>) {
     let position = self.position();
-    if let Some(song) = self.current.clone() {
+    if let Some(song) = self.saved.current.clone() {
       self.left = Some(Left {
         song,
         position,
@@ -388,7 +421,7 @@ impl State {
 
   /// Whether the song that was left can still be returned to.
   fn returnable(&self, entry: u64) -> bool {
-    let current = self.current.as_ref().map(|e| e.entry);
+    let current = self.saved.current.as_ref().map(|e| e.entry);
     self.left.as_ref().is_some_and(|left| {
       left.song.entry == entry && current == left.next.as_ref().map(|t| t.entry.entry)
     })
@@ -402,7 +435,7 @@ impl State {
     if let Some(handle) = self.handle.take() {
       let _ = handle.stop();
     }
-    if let Some(entry) = self.current.take() {
+    if let Some(entry) = self.saved.current.take() {
       self.saved.history.push_back(entry);
       if self.saved.history.len() > HISTORY {
         self.saved.history.pop_front();
@@ -430,7 +463,11 @@ impl Room {
     http: reqwest::Client,
     file: PathBuf,
   ) -> Arc<Self> {
-    let saved: Saved = read(&file);
+    let mut saved: Saved = read(&file);
+    if let Some(mut current) = saved.current.take() {
+      current.first = true;
+      saved.queue.insert(0, current);
+    }
     let entries = saved.history.iter().chain(&saved.queue);
     let last = entries.map(|e| e.entry).max().unwrap_or_default();
     // Open players may still show songs from before a restart, whose numbers must stay unused.
@@ -479,13 +516,13 @@ impl Room {
     let state = self.state();
     let mut snapshot = json!({
       "type": "state",
-      "current": state.current,
+      "current": state.saved.current,
       "position": state.position().as_secs_f64(),
       "running": state.since.is_some(),
       "paused": state.paused,
       "paused_by": state.paused_by,
       "alone": state.alone,
-      "loading": state.current.is_some() && state.handle.is_none() && !state.blocked,
+      "loading": state.saved.current.is_some() && state.handle.is_none() && !state.blocked,
       "error": state.error,
       "off": state.off,
     });
@@ -510,13 +547,13 @@ impl Room {
     let mut songs = state.saved.queue.iter().chain(&state.upcoming);
     let found = match entry {
       Some(entry) => songs.find(|e| e.entry == entry),
-      None => state.current.as_ref(),
+      None => state.saved.current.as_ref(),
     };
     found.map(|e| e.song.title.clone())
   }
 
   pub fn playing(&self) -> Option<u64> {
-    self.state().current.as_ref().map(|e| e.entry)
+    self.state().saved.current.as_ref().map(|e| e.entry)
   }
 
   pub fn paused(&self) -> bool {
@@ -526,7 +563,7 @@ impl Room {
   /// The playing song's title and artist.
   pub fn current(&self) -> Option<String> {
     let state = self.state();
-    let song = &state.current.as_ref()?.song;
+    let song = &state.saved.current.as_ref()?.song;
     Some(format!("{}, {}", song.title, song.artist))
   }
 
@@ -583,7 +620,7 @@ impl Room {
       state.leave(None);
       state.end_current();
       state.channel = None;
-      state.off.clear();
+      state.welcome();
       state.paused = false;
       self.save(&state);
     }
@@ -659,7 +696,7 @@ impl Room {
         state.deal(entries);
         let mut places = state.places(owner);
         // Something just chosen starts the music, not a song left waiting.
-        if state.current.is_none() {
+        if state.saved.current.is_none() {
           places.retain(|at| *at > 0);
         }
         state.mix(&places, since);
@@ -668,7 +705,10 @@ impl Room {
       }
       state.error = None;
       self.save(&state);
-      (ids, state.current.is_none().then_some(state.generation))
+      (
+        ids,
+        state.saved.current.is_none().then_some(state.generation),
+      )
     };
     if let Some(generation) = idle {
       self.advance(generation);
@@ -689,7 +729,7 @@ impl Room {
     self.join(channel).await?;
     let (generation, idle, retry) = {
       let mut state = self.state();
-      if state.current.is_some() {
+      if state.saved.current.is_some() {
         // Two people pausing together both want silence.
         if paused == Some(state.paused) {
           return Ok(false);
@@ -702,7 +742,7 @@ impl Room {
       if retry {
         state.error = None;
       }
-      (state.generation, state.current.is_none(), retry)
+      (state.generation, state.saved.current.is_none(), retry)
     };
     if idle {
       self.advance(generation);
@@ -717,7 +757,7 @@ impl Room {
   pub fn skip(self: &Arc<Self>, entry: Option<u64>) -> bool {
     let generation = {
       let mut state = self.state();
-      let current = state.current.as_ref().map(|e| e.entry);
+      let current = state.saved.current.as_ref().map(|e| e.entry);
       if state.channel.is_none() || (entry.is_some() && entry != current) {
         return false;
       }
@@ -745,7 +785,7 @@ impl Room {
       if state.position() < Duration::from_secs(4)
         && let Some(last) = state.saved.history.pop_back()
       {
-        if let Some(mut current) = state.current.take() {
+        if let Some(mut current) = state.saved.current.take() {
           current.first = true;
           state.saved.queue.insert(0, current);
         }
@@ -765,10 +805,10 @@ impl Room {
     {
       let mut state = self.state();
       // The song may have changed while someone was choosing a place in it.
-      if entry.is_some() && entry != state.current.as_ref().map(|e| e.entry) {
+      if entry.is_some() && entry != state.saved.current.as_ref().map(|e| e.entry) {
         return Ok(false);
       }
-      if state.current.is_none() {
+      if state.saved.current.is_none() {
         return Ok(false);
       }
       let position = Duration::try_from_secs_f64(seconds)?;
@@ -823,6 +863,9 @@ impl Room {
       };
       if !changed {
         return None;
+      }
+      if on {
+        state.even();
       }
       state.settle();
       (name, !on && state.off.is_empty())
@@ -928,7 +971,12 @@ impl Room {
     by: Option<Person>,
   ) -> Result<()> {
     let known = |state: &State| {
-      state.find(entry).is_some() || state.current.as_ref().is_some_and(|e| e.entry == entry)
+      state.find(entry).is_some()
+        || state
+          .saved
+          .current
+          .as_ref()
+          .is_some_and(|e| e.entry == entry)
     };
     if !known(&self.state()) {
       return Err(GONE.into());
@@ -936,7 +984,12 @@ impl Room {
     self.join(channel).await?;
     let first = {
       let mut state = self.state();
-      if state.current.as_ref().is_some_and(|e| e.entry == entry) {
+      if state
+        .saved
+        .current
+        .as_ref()
+        .is_some_and(|e| e.entry == entry)
+      {
         return Ok(());
       }
       let next = state.find(entry).ok_or(GONE)?;
@@ -975,7 +1028,7 @@ impl Room {
         return Err(LATE.into());
       }
       let left = state.left.take().ok_or(LATE)?;
-      state.current = None;
+      state.saved.current = None;
       if let Some(Taken { entry, queued, at }) = left.next {
         let list = if queued {
           &mut state.saved.queue
@@ -1008,7 +1061,7 @@ impl Room {
       state.paused = false;
       let next = state.next();
       state.chosen = None;
-      state.current = if let Some(at) = next {
+      state.saved.current = if let Some(at) = next {
         Some(state.saved.queue.remove(at))
       } else if !state.upcoming.is_empty() {
         Some(state.upcoming.remove(0))
@@ -1016,14 +1069,18 @@ impl Room {
         None
       };
       if let Some((entry, position, paused)) = state.resume.take()
-        && state.current.as_ref().is_some_and(|e| e.entry == entry)
+        && state
+          .saved
+          .current
+          .as_ref()
+          .is_some_and(|e| e.entry == entry)
       {
         state.offset = position;
         state.paused = paused;
       }
       state.settle();
       self.save(&state);
-      state.current.is_some().then_some(state.generation)
+      state.saved.current.is_some().then_some(state.generation)
     };
     self.changed();
     self.refill(false);
@@ -1035,7 +1092,7 @@ impl Room {
   async fn start(self: Arc<Self>, generation: u64) {
     let (song, download) = {
       let mut state = self.state();
-      let Some(song) = state.current.as_ref().map(|e| e.song.clone()) else {
+      let Some(song) = state.saved.current.as_ref().map(|e| e.song.clone()) else {
         return;
       };
       if state.generation != generation {
@@ -1177,11 +1234,11 @@ impl Room {
       let mut seeds: Vec<String> = Vec::new();
       let picked = state.saved.queue.iter().rev().filter(|e| state.plays(e));
       let picked = picked
-        .chain(&state.current)
+        .chain(&state.saved.current)
         .chain(state.saved.history.iter().rev())
         .filter(|e| e.picked);
       // What is playing also counts, which keeps a long autoplay run from circling its first songs.
-      for entry in picked.take(4).chain(&state.current) {
+      for entry in picked.take(4).chain(&state.saved.current) {
         if !seeds.contains(&entry.song.id) {
           seeds.push(entry.song.id.clone());
         }
@@ -1207,7 +1264,7 @@ impl Room {
         let mut used: HashSet<_> = history
           .chain(&state.saved.queue)
           .chain(&state.upcoming)
-          .chain(&state.current)
+          .chain(&state.saved.current)
           .map(|e| e.song.key())
           .collect();
         let count = UPCOMING.saturating_sub(state.upcoming.len());
@@ -1218,7 +1275,7 @@ impl Room {
           let entry = state.entry(song, false, None);
           state.upcoming.push(entry);
         }
-        let start = state.channel.is_some() && state.current.is_none();
+        let start = state.channel.is_some() && state.saved.current.is_none();
         (start && !state.upcoming.is_empty()).then_some(state.generation)
       };
       if let Some(generation) = start {
