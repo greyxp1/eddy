@@ -16,7 +16,7 @@ const FACES = 5;
 // The most songs the queue holds.
 const LIMIT = 1000;
 
-let state = { queue: [], upcoming: [], recent: [], people: [], position: 0 };
+let state = { queue: [], upcoming: [], recent: [], people: [], only: [], position: 0 };
 // Everyone's songs, while the state only holds the ones that will play.
 let queued = [];
 let received = 0;
@@ -685,21 +685,23 @@ $("queue").onscroll = () => {
 };
 
 $("clear").onclick = () => {
-  const person = state.only && queued.find(({ by }) => by?.id === state.only)?.by;
-  remove(state.queue.map((entry) => entry.entry), person ? `Cleared ${person.name}'s songs` : "Cleared the queue");
+  const names = [...owners().values()].filter(({ id }) => state.only.includes(id)).map(({ name }) => name);
+  remove(state.queue.map((entry) => entry.entry), names.length ? `Cleared songs from ${new Intl.ListFormat("en-GB").format(names)}` : "Cleared the queue");
 };
 
-/** Offers to play only one person's songs once several people have some waiting. */
+const owners = () => new Map(queued.filter(({ by }) => by).map(({ by }) => [by.id, by]));
+
+/** Offers to play only some people's songs once several have some waiting. */
 function renderFilter() {
-  const people = new Map(queued.filter(({ by }) => by).map(({ by }) => [by.id, by]));
-  const choice = (only, ...content) => {
+  const people = owners();
+  const choice = (person, ...content) => {
     const node = el("button", { type: "button" }, ...content);
-    node.setAttribute("aria-pressed", only === state.only);
-    node.onclick = () => act("filter", { only });
+    node.setAttribute("aria-pressed", person ? state.only.includes(person) : !state.only.length);
+    node.onclick = () => act("filter", { person });
     return node;
   };
   const choices = [...people.values()].map((person) => choice(person.id, face(person, ""), person.name));
-  $("filter").replaceChildren(...(state.only || people.size > 1 ? [choice(null, "Everyone"), ...choices] : []));
+  $("filter").replaceChildren(...(state.only.length || people.size > 1 ? [choice(null, "Everyone"), ...choices] : []));
 }
 
 $("showqueue").onclick = () => showQueue(!document.body.classList.contains("queue"));
@@ -1233,8 +1235,8 @@ function connect() {
     // The queue only comes along when it has changed.
     state = { ...state, ...message };
     queued = message.queue ?? queued;
-    const listed = message.queue || state.only !== only;
-    if (listed) state.queue = queued.filter(({ picked, by }) => !state.only || !picked || by?.id === state.only);
+    const listed = message.queue || String(state.only) !== String(only);
+    if (listed) state.queue = queued.filter(({ picked, by }) => !state.only.length || !picked || state.only.includes(by?.id));
     received = performance.now();
     document.body.classList.remove("offline", "connecting");
     document.querySelector("header").inert = false;

@@ -114,8 +114,8 @@ struct State {
   saved: Saved,
   current: Option<Entry>,
   upcoming: Vec<Entry>,
-  /// Whose songs play while the others' wait in the queue.
-  only: Option<UserId>,
+  /// Whose songs play while the others' wait in the queue, or nobody to play everyone's.
+  only: Vec<UserId>,
   /// Plays next, whoever added it.
   chosen: Option<u64>,
   removed: HashSet<String>,
@@ -281,8 +281,14 @@ impl State {
     }
   }
 
+  fn chose(&self, entry: &Entry) -> bool {
+    entry
+      .owner()
+      .is_some_and(|owner| self.only.contains(&owner))
+  }
+
   fn plays(&self, entry: &Entry) -> bool {
-    self.only.is_none() || !entry.picked || entry.owner() == self.only
+    self.only.is_empty() || !entry.picked || self.chose(entry)
   }
 
   /// The place in the queue of the song to play next.
@@ -294,8 +300,8 @@ impl State {
 
   /// Ends the filter when someone else queues a song, which would otherwise never play.
   fn admit(&mut self, by: Option<&Person>) {
-    if self.only != by.map(|person| person.id) {
-      self.only = None;
+    if !by.is_some_and(|person| self.only.contains(&person.id)) {
+      self.only.clear();
     }
   }
 
@@ -535,7 +541,7 @@ impl Room {
       state.leave(None);
       state.end_current();
       state.channel = None;
-      state.only = None;
+      state.only.clear();
       state.paused = false;
       self.save(&state);
     }
@@ -720,8 +726,8 @@ impl Room {
     {
       let mut state = self.state();
       let state = &mut *state;
-      let owned = |state: &State| state.saved.queue.iter().any(|e| e.owner() == state.only);
-      let filtered = state.only.is_some() && owned(state);
+      let owned = |state: &State| state.saved.queue.iter().any(|e| state.chose(e));
+      let filtered = owned(state);
       for id in entries {
         for list in [&mut state.saved.queue, &mut state.upcoming] {
           if let Some(i) = list.iter().position(|e| e.entry == *id) {
@@ -733,9 +739,9 @@ impl Room {
           }
         }
       }
-      // Clearing one person's songs brings back the others'.
+      // Clearing the chosen people's songs brings back the others'.
       if filtered && !owned(state) {
-        state.only = None;
+        state.only.clear();
       }
       while state.trash.len() > QUEUE {
         state.trash.pop_front();
@@ -747,21 +753,28 @@ impl Room {
     self.refill(false);
   }
 
-  /// Plays only one person's songs, or everyone's. Returns that person if this changed anything.
-  pub fn filter(self: &Arc<Self>, only: Option<UserId>) -> Option<Option<Person>> {
-    let person = {
+  /// Adds or removes someone whose songs play while the others' wait, or plays everyone's. Returns
+  /// the people chosen now, if this changed anything.
+  pub fn filter(self: &Arc<Self>, person: Option<UserId>) -> Option<Vec<Person>> {
+    let chosen = {
       let mut state = self.state();
-      let mut people = state.saved.queue.iter().filter_map(|e| e.by.as_ref());
-      let person = people.find(|person| Some(person.id) == only).cloned();
-      if state.only == only || person.is_some() != only.is_some() {
+      let mut people: Vec<Person> = Vec::new();
+      for by in state.saved.queue.iter().filter_map(|e| e.by.as_ref()) {
+        if !people.iter().any(|p| p.id == by.id) {
+          people.push(by.clone());
+        }
+      }
+      let before = state.only.clone();
+      people.retain(|p| person.is_some_and(|id| before.contains(&p.id) != (p.id == id)));
+      state.only = people.iter().map(|p| p.id).collect();
+      if state.only == before {
         return None;
       }
-      state.only = only;
-      person
+      people
     };
     self.changed();
     self.preload();
-    Some(person)
+    Some(chosen)
   }
 
   /// Puts removed songs back where they were.

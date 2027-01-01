@@ -148,7 +148,8 @@ enum Request {
     entries: Vec<u64>,
   },
   Filter {
-    only: Option<UserId>,
+    /// Chosen or no longer chosen, or nobody to play everyone's songs.
+    person: Option<UserId>,
   },
   Restore {
     entries: Vec<u64>,
@@ -443,14 +444,23 @@ async fn handle(
       };
       tell(done, entries).await;
     }
-    Request::Filter { only } => {
-      let done = match room.filter(only) {
-        None => return Ok(Value::Null),
-        Some(None) => "is playing everyone's songs".into(),
-        Some(Some(other)) if person().await.is_some_and(|by| by.id == other.id) => {
-          "is playing only their own songs".into()
+    Request::Filter { person: toggled } => {
+      let Some(chosen) = room.filter(toggled) else {
+        return Ok(Value::Null);
+      };
+      let by = person().await.map(|by| by.id);
+      let done = match &chosen[..] {
+        [] => "is playing everyone's songs".into(),
+        [one] if Some(one.id) == by => "is playing only their own songs".into(),
+        [rest @ .., last] => {
+          let rest: Vec<_> = rest.iter().map(|p| p.name.as_str()).collect();
+          let and = if rest.is_empty() { "" } else { " and " };
+          format!(
+            "is playing only songs from {}{and}{}",
+            rest.join(", "),
+            last.name
+          )
         }
-        Some(Some(other)) => format!("is playing only {}'s songs", other.name),
       };
       tell(done, vec![]).await;
     }
