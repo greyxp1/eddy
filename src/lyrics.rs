@@ -610,13 +610,21 @@ impl Find<'_> {
       }
       other => other?,
     };
-    let xml = roxmltree::Document::parse(string(&reply["lyrics"]))?;
-    let body = xml
-      .descendants()
-      .find_map(|n| n.attribute("LyricContent"))
-      .ok_or("missing QRC body")?;
-    // XML attribute normalization replaces literal line breaks with spaces.
-    Ok(worded(&body.replace('[', "\n["), Timing::Qrc))
+    // QQ leaves quotes and ampersands in the attribute unescaped, which no XML parser accepts.
+    let body = string(&reply["lyrics"])
+      .split_once("LyricContent=\"")
+      .and_then(|(_, rest)| rest.rsplit_once("\"/>"));
+    // Instrumental songs have a plain notice instead.
+    let Some((body, _)) = body else {
+      return Ok(Vec::new());
+    };
+    let body = body
+      .replace("&quot;", "\"")
+      .replace("&apos;", "'")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&amp;", "&");
+    Ok(worded(&body, Timing::Qrc))
   }
 
   async fn kugou(&self) -> Result<Vec<Line>> {
