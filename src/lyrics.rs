@@ -184,8 +184,11 @@ async fn lookup(
   }))
   .await;
   let failed = results.iter().any(Result::is_err);
-  let found = results.into_iter().flatten().collect();
-  let lines = choose(found);
+  let found: Vec<_> = results.into_iter().flatten().collect();
+  let mut lines = choose(&found);
+  for other in &found {
+    uncensor(&mut lines, other);
+  }
   if failed && lines.is_empty() {
     return Err("Couldn't check all lyric sources".into());
   }
@@ -193,7 +196,7 @@ async fn lookup(
 }
 
 /// Takes the source most others agree with, preferring words over lines over untimed text.
-fn choose(found: Vec<Vec<Line>>) -> Vec<Line> {
+fn choose(found: &[Vec<Line>]) -> Vec<Line> {
   let timed: Vec<_> = found
     .iter()
     .filter(|l| l.iter().any(|l| l.start.is_some()))
@@ -219,10 +222,92 @@ fn choose(found: Vec<Vec<Line>>) -> Vec<Line> {
     }
     return lines;
   }
-  found
-    .into_iter()
-    .find(|lines| !lines.is_empty())
-    .unwrap_or_default()
+  let untimed = found.iter().find(|lines| !lines.is_empty());
+  untimed.cloned().unwrap_or_default()
+}
+
+/// A word without the punctuation around it.
+fn bare(word: &str) -> &str {
+  word.trim_matches(|c: char| !c.is_alphanumeric() && c != '*')
+}
+
+/// The letters left at either end of a censored word such as "f**k".
+fn censored(word: &str) -> Option<(String, String)> {
+  let word = bare(word);
+  let (start, end) = (word.find('*')?, word.rfind('*')?);
+  // A single star within a word hides a letter, while others mark things like "*sighs*".
+  let hidden = word.contains("**") || (start == end && start > 0 && end + 1 < word.len());
+  hidden.then(|| (plain(&word[..start]), plain(&word[end + 1..])))
+}
+
+/// Fills in censored words from another source, wherever the words around them are the same.
+fn uncensor(lines: &mut [Line], other: &[Line]) {
+  let split = |lines: &[Line]| -> Vec<String> {
+    let words = lines.iter().flat_map(|line| line.text.split_whitespace());
+    words.map(String::from).collect()
+  };
+  let (words, other) = (split(lines), split(other));
+  let hidden: Vec<_> = words.iter().map(|word| censored(word)).collect();
+  if other.is_empty() || hidden.iter().all(Option::is_none) {
+    return;
+  }
+  let read = |words: &[String]| -> Vec<_> { words.iter().map(|word| plain(word)).collect() };
+  let (ours, theirs) = (read(&words), read(&other));
+  // Exact words count for more, so that a censored one never takes their place.
+  let same = |i: usize, j: usize| match &hidden[i] {
+    Some((start, end)) => u32::from(
+      censored(&other[j]).is_none()
+        && theirs[j].len() > start.len() + end.len()
+        && theirs[j].starts_with(start.as_str())
+        && theirs[j].ends_with(end.as_str()),
+    ),
+    None => 2 * u32::from(!ours[i].is_empty() && ours[i] == theirs[j]),
+  };
+  // The longest run of words both sources share, in order.
+  let width = other.len() + 1;
+  let mut best = vec![0; (words.len() + 1) * width];
+  for i in (0..words.len()).rev() {
+    for j in (0..other.len()).rev() {
+      let score = same(i, j);
+      let pair = if score > 0 {
+        score + best[(i + 1) * width + j + 1]
+      } else {
+        0
+      };
+      best[i * width + j] = pair
+        .max(best[(i + 1) * width + j])
+        .max(best[i * width + j + 1]);
+    }
+  }
+  let mut pairs = vec![None; words.len()];
+  let (mut i, mut j) = (0, 0);
+  while i < words.len() && j < other.len() {
+    let score = same(i, j);
+    if score > 0 && best[i * width + j] == score + best[(i + 1) * width + j + 1] {
+      pairs[i] = Some(j);
+      (i, j) = (i + 1, j + 1);
+    } else if best[i * width + j] == best[(i + 1) * width + j] {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+  let found = |i: usize| {
+    hidden[i].as_ref()?;
+    let j = pairs[i]?;
+    let before = i > 0 && j > 0 && pairs[i - 1] == Some(j - 1);
+    let after = pairs.get(i + 1) == Some(&Some(j + 1));
+    (before || after).then(|| bare(&other[j]))
+  };
+  let mut at = 0;
+  for line in lines {
+    let count = line.text.split_whitespace().count();
+    let fills: Vec<_> = (at..at + count).map(found).collect();
+    at += count;
+    if fills.iter().any(Option::is_some) {
+      line.fill(&fills);
+    }
+  }
 }
 
 /// The usual time between the lines two sources share, or nothing if they share too few.
@@ -252,6 +337,43 @@ fn ahead(lines: &[Line], other: &[Line]) -> Option<f64> {
 }
 
 impl Line {
+  /// Replaces the words that have a replacement.
+  fn fill(&mut self, fills: &[Option<&str>]) {
+    let replace = |text: &str, fills: &mut dyn Iterator<Item = &Option<&str>>| -> String {
+      let parts = text.split_inclusive(char::is_whitespace).map(|part| {
+        let fill = (!part.trim().is_empty()).then(|| fills.next().copied().flatten());
+        match fill.flatten() {
+          Some(fill) => part.replacen(bare(part), fill, 1),
+          None => part.into(),
+        }
+      });
+      parts.collect()
+    };
+    self.text = replace(&self.text, &mut fills.iter());
+    // Each star can have its own time, so a word's pieces are joined before it is replaced.
+    let mut fills = fills.iter();
+    let mut words = Vec::new();
+    let mut pieces = std::mem::take(&mut self.words).into_iter().peekable();
+    while let Some(first) = pieces.next() {
+      let mut whole = vec![first];
+      while !whole
+        .last()
+        .is_some_and(|w| w.2.ends_with(char::is_whitespace))
+        && let Some(piece) = pieces.next_if(|p| !p.2.starts_with(char::is_whitespace))
+      {
+        whole.push(piece);
+      }
+      let text: String = whole.iter().map(|w| w.2.as_str()).collect();
+      let filled = replace(&text, &mut fills);
+      if filled == text {
+        words.extend(whole);
+      } else {
+        words.push((whole[0].0, whole[whole.len() - 1].1, filled));
+      }
+    }
+    self.words = words;
+  }
+
   fn shift(&mut self, by: f64) {
     self.start = self.start.map(|start| start + by);
     for (start, end, _) in &mut self.words {
