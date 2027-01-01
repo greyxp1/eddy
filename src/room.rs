@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 
 use crate::Result;
 use crate::music::{self, Song};
-use crate::youtube;
+use crate::youtube::{self, Refused};
 
 const HISTORY: usize = 200;
 const UPCOMING: usize = 20;
@@ -137,6 +137,8 @@ struct State {
   refill: u64,
   entries: u64,
   failures: u32,
+  /// The current song failed for a reason that affects every song, so resuming tries it again.
+  blocked: bool,
   error: Option<String>,
 }
 
@@ -355,6 +357,7 @@ impl State {
 
   fn end_current(&mut self) {
     self.generation += 1;
+    self.blocked = false;
     self.offset = Duration::ZERO;
     self.since = None;
     if let Some(handle) = self.handle.take() {
@@ -443,7 +446,7 @@ impl Room {
       "paused": state.paused,
       "paused_by": state.paused_by,
       "alone": state.alone,
-      "loading": state.current.is_some() && state.handle.is_none(),
+      "loading": state.current.is_some() && state.handle.is_none() && !state.blocked,
       "error": state.error,
       "only": state.only,
     });
@@ -633,7 +636,7 @@ impl Room {
     by: Option<Person>,
   ) -> Result<bool> {
     self.join(channel).await?;
-    let idle = {
+    let (generation, idle, retry) = {
       let mut state = self.state();
       if state.current.is_some() {
         // Two people pausing together both want silence.
@@ -644,10 +647,16 @@ impl Room {
         state.paused_by = by;
         state.apply();
       }
-      state.current.is_none().then_some(state.generation)
+      let retry = std::mem::take(&mut state.blocked);
+      if retry {
+        state.error = None;
+      }
+      (state.generation, state.current.is_none(), retry)
     };
-    if let Some(generation) = idle {
+    if idle {
       self.advance(generation);
+    } else if retry {
+      tokio::spawn(self.clone().start(generation));
     }
     self.changed();
     Ok(true)
@@ -991,6 +1000,18 @@ impl Room {
         let mut state = self.state();
         if state.generation != generation {
           return;
+        }
+        if !e.downcast_ref::<Refused>().is_some_and(|e| !e.all) {
+          state.blocked = true;
+          state.paused = true;
+          state.paused_by = None;
+          state.failures = 0;
+          state.error = Some(format!(
+            "Couldn't play {}, press play to try again",
+            song.title
+          ));
+          drop(state);
+          return self.changed();
         }
         state.error = Some(format!("Couldn't play {}", song.title));
         state.failures = (state.failures + 1) % 5;

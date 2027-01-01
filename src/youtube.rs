@@ -16,6 +16,21 @@ struct Source {
   size: usize,
 }
 
+#[derive(Debug)]
+pub struct Refused {
+  reason: String,
+  /// YouTube asks for a sign-in on every track from an address it takes for a bot.
+  pub all: bool,
+}
+
+impl std::fmt::Display for Refused {
+  fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    write!(f, "YouTube refused this track: {}", self.reason)
+  }
+}
+
+impl std::error::Error for Refused {}
+
 pub fn video_id(link: &str) -> Option<&str> {
   let id = link
     .split_once("v=")
@@ -35,9 +50,13 @@ pub async fn download(http: &Client, id: &str) -> Result<Arc<[u8]>> {
   let mut tries = 0;
   loop {
     tries += 1;
-    let source = resolve(http, id).await?;
-    match fetch(http, &source).await {
+    let audio = async {
+      let source = resolve(http, id).await?;
+      fetch(http, &source).await
+    };
+    match audio.await {
       Ok(audio) => return Ok(audio.into()),
+      Err(e) if e.is::<Refused>() => return Err(e),
       // Some URLs are refused after the first chunk, which a newly resolved one fixes.
       Err(e) if tries < 6 => warn!("download attempt {tries} for {id} failed: {e}"),
       Err(e) => return Err(e),
@@ -109,7 +128,11 @@ async fn resolve(http: &Client, id: &str) -> Result<Source> {
     // Requests without a visitor can be refused, and the refusal supplies one.
     match reply["responseContext"]["visitorData"].as_str() {
       Some(data) if visitor.is_none() => visitor = Some(data.into()),
-      _ => return Err(format!("YouTube refused this track: {}", string(&status["reason"])).into()),
+      _ => {
+        let reason = string(&status["reason"]).to_owned();
+        let all = status["status"] == "LOGIN_REQUIRED" && !reason.contains("your age");
+        return Err(Refused { reason, all }.into());
+      }
     }
   };
   let format = reply["streamingData"]["adaptiveFormats"]
@@ -130,7 +153,10 @@ async fn resolve(http: &Client, id: &str) -> Result<Source> {
         f["bitrate"].as_u64(),
       )
     })
-    .ok_or("no direct Opus audio available")?;
+    .ok_or_else(|| Refused {
+      reason: "no direct Opus audio available".into(),
+      all: false,
+    })?;
   Ok(Source {
     url: string(&format["url"]).into(),
     size: string(&format["contentLength"]).parse()?,
