@@ -191,17 +191,19 @@ section:has(li) ~ :is(#later, #earlier) { border-top: 1px solid var(--line); mar
 #call { display: none; align-items: center; gap: 10px; padding: 14px 8px 0; color: var(--dim); }
 .bar { display: flex; align-items: baseline; gap: 4px; }
 #next .bar { align-items: center; padding: 12px 2px 6px 0; }
-#next h2 { margin-right: auto; padding-block: 0; }
+#next h2 { flex: none; padding-block: 0; }
 :is(#shuffle, #clear) { width: 32px; height: 32px; color: var(--dim); }
 :is(#shuffle, #clear) svg { width: 20px; height: 20px; }
 #clear:hover { color: #fff; }
 #shuffle[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
 #shuffle:disabled { visibility: hidden; }
-#filter { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 10px; }
-#filter:empty { display: none; }
-#filter button { display: flex; align-items: center; gap: 6px; max-width: 100%; min-height: 30px; padding: 4px 10px; border-radius: 15px; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; text-align: start; }
-#filter button:hover { background: var(--hover); color: #fff; }
-#filter button[aria-pressed="true"] { background: #ffffff2b; color: #fff; }
+#filter { display: flex; flex: 1; flex-wrap: wrap; }
+#filter button { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; }
+#filter .face, #filter button::after { grid-area: 1 / 1; }
+#filter button:hover { background: var(--hover); }
+#filter .face { width: 24px; height: 24px; }
+#filter button[aria-pressed="false"] .face { opacity: .35; filter: grayscale(1); }
+#filter button[aria-pressed="false"]::after { content: ""; width: 28px; height: 2px; border-radius: 1px; background: #fff; box-shadow: 0 0 0 2px #0b0d1a; rotate: -45deg; pointer-events: none; }
 .item { position: relative; display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 6px 8px; border-radius: 8px; }
 .item:hover { background: var(--hover); }
 .item .art { width: 40px; height: 40px; }
@@ -346,7 +348,7 @@ body:not(.idle) :is(#now .art, #now b) { cursor: pointer; }
   .item .icon { width: 44px; height: 44px; }
   .item time { display: none; }
   :is(#shuffle, #clear) { width: 44px; height: 44px; }
-  #filter button { min-height: 44px; border-radius: 22px; }
+  #filter button { width: 40px; height: 44px; }
   #now { height: 48px; }
   #now .art { width: 48px; height: 48px; }
   #heading:not(:empty) { flex-wrap: wrap; gap: 12px; }

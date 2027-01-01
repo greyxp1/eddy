@@ -16,7 +16,7 @@ const FACES = 5;
 // The most songs the queue holds.
 const LIMIT = 1000;
 
-let state = { queue: [], upcoming: [], recent: [], people: [], only: [], position: 0 };
+let state = { queue: [], upcoming: [], recent: [], people: [], off: [], position: 0 };
 // Everyone's songs, while the state only holds the ones that will play.
 let queued = [];
 let received = 0;
@@ -684,25 +684,27 @@ $("queue").onscroll = () => {
 };
 
 $("clear").onclick = () => {
-  const names = [...owners().values()].filter(({ id }) => state.only.includes(id)).map(({ name }) => name);
-  remove(state.queue.map((entry) => entry.entry), names.length ? `Cleared songs from ${new Intl.ListFormat("en-GB").format(names)}` : "Cleared the queue");
+  const people = [...owners().values()];
+  const names = people.filter(({ id }) => !state.off.includes(id)).map(({ name }) => name);
+  remove(state.queue.map((entry) => entry.entry), names.length < people.length ? `Cleared songs from ${new Intl.ListFormat("en-GB").format(names)}` : "Cleared the queue");
 };
 
 $("shuffle").onclick = () => act("shuffle", { on: !state.shuffle });
 
 const owners = () => new Map(queued.filter(({ by }) => by).map(({ by }) => [by.id, by]));
 
-/** Offers to play only some people's songs once several have some waiting. */
+/** Offers to turn people's songs off once several have some waiting. */
 function renderFilter() {
-  const people = owners();
-  const choice = (person, ...content) => {
-    const node = el("button", { type: "button" }, ...content);
-    node.setAttribute("aria-pressed", person ? state.only.includes(person) : !state.only.length);
-    node.onclick = () => act("filter", { person });
+  const people = [...owners().values()];
+  const choices = people.map((person) => {
+    const on = !state.off.includes(person.id);
+    const node = el("button", { type: "button" }, face(person, `Turn ${on ? "off" : "on"} ${person.name}'s songs`));
+    node.setAttribute("aria-label", `${person.name}'s songs`);
+    node.setAttribute("aria-pressed", on);
+    node.onclick = () => act("filter", { person: person.id, on: !on });
     return node;
-  };
-  const choices = [...people.values()].map((person) => choice(person.id, face(person, ""), person.name));
-  $("filter").replaceChildren(...(state.only.length || people.size > 1 ? [choice(null, "Everyone"), ...choices] : []));
+  });
+  $("filter").replaceChildren(...(people.length > 1 ? choices : []));
 }
 
 $("showqueue").onclick = () => showQueue(!document.body.classList.contains("queue"));
@@ -1232,12 +1234,12 @@ function connect() {
       return message.error ? reject(new Error(message.error)) : resolve(message.result);
     }
     if (message.known) remember("known", message.known);
-    const { error, only } = state;
+    const { error, off } = state;
     // The queue only comes along when it has changed.
     state = { ...state, ...message };
     queued = message.queue ?? queued;
-    const listed = message.queue || String(state.only) !== String(only);
-    if (listed) state.queue = queued.filter(({ picked, by }) => !state.only.length || !picked || state.only.includes(by?.id));
+    const listed = message.queue || String(state.off) !== String(off);
+    if (listed) state.queue = queued.filter(({ picked, by }) => !picked || !state.off.includes(by?.id));
     received = performance.now();
     document.body.classList.remove("offline", "connecting");
     document.querySelector("header").inert = false;

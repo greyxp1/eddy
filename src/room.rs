@@ -121,8 +121,8 @@ struct State {
   saved: Saved,
   current: Option<Entry>,
   upcoming: Vec<Entry>,
-  /// Whose songs play while the others' wait in the queue, or nobody to play everyone's.
-  only: Vec<UserId>,
+  /// Whose songs wait while the others' play.
+  off: HashSet<UserId>,
   /// Plays next, whoever added it.
   chosen: Option<u64>,
   removed: HashSet<String>,
@@ -320,14 +320,16 @@ impl State {
     }
   }
 
-  fn chose(&self, entry: &Entry) -> bool {
-    entry
-      .owner()
-      .is_some_and(|owner| self.only.contains(&owner))
+  fn plays(&self, entry: &Entry) -> bool {
+    !entry.picked || entry.owner().is_none_or(|owner| !self.off.contains(&owner))
   }
 
-  fn plays(&self, entry: &Entry) -> bool {
-    self.only.is_empty() || !entry.picked || self.chose(entry)
+  /// Turns everyone back on once only songs that are turned off are left, which would otherwise
+  /// never play.
+  fn settle(&mut self) {
+    if !self.saved.queue.iter().any(|e| self.plays(e)) {
+      self.off.clear();
+    }
   }
 
   /// The place in the queue of the song to play next.
@@ -337,10 +339,10 @@ impl State {
     chosen.or_else(|| queue.iter().position(|e| self.plays(e)))
   }
 
-  /// Ends the filter when someone else queues a song, which would otherwise never play.
+  /// Turns someone back on when they queue a song.
   fn admit(&mut self, by: Option<&Person>) {
-    if !by.is_some_and(|person| self.only.contains(&person.id)) {
-      self.only.clear();
+    if let Some(person) = by {
+      self.off.remove(&person.id);
     }
   }
 
@@ -485,7 +487,7 @@ impl Room {
       "alone": state.alone,
       "loading": state.current.is_some() && state.handle.is_none() && !state.blocked,
       "error": state.error,
-      "only": state.only,
+      "off": state.off,
     });
     let songs = state.saved.queue.iter().chain(&state.upcoming);
     let songs = songs.map(|e| (e.entry, e.picked)).collect();
@@ -581,7 +583,7 @@ impl Room {
       state.leave(None);
       state.end_current();
       state.channel = None;
-      state.only.clear();
+      state.off.clear();
       state.paused = false;
       self.save(&state);
     }
@@ -785,8 +787,6 @@ impl Room {
     {
       let mut state = self.state();
       let state = &mut *state;
-      let owned = |state: &State| state.saved.queue.iter().any(|e| state.chose(e));
-      let filtered = owned(state);
       for id in entries {
         for list in [&mut state.saved.queue, &mut state.upcoming] {
           if let Some(i) = list.iter().position(|e| e.entry == *id) {
@@ -798,10 +798,7 @@ impl Room {
           }
         }
       }
-      // Clearing the chosen people's songs brings back the others'.
-      if filtered && !owned(state) {
-        state.only.clear();
-      }
+      state.settle();
       while state.trash.len() > QUEUE {
         state.trash.pop_front();
       }
@@ -812,28 +809,27 @@ impl Room {
     self.refill(false);
   }
 
-  /// Adds or removes someone whose songs play while the others' wait, or plays everyone's. Returns
-  /// the people chosen now, if this changed anything.
-  pub fn filter(self: &Arc<Self>, person: Option<UserId>) -> Option<Vec<Person>> {
-    let chosen = {
+  /// Turns someone's waiting songs on or off. Returns their name if this changed anything, and
+  /// whether it left everyone on.
+  pub fn filter(self: &Arc<Self>, person: UserId, on: bool) -> Option<(String, bool)> {
+    let changed = {
       let mut state = self.state();
-      let mut people: Vec<Person> = Vec::new();
-      for by in state.saved.queue.iter().filter_map(|e| e.by.as_ref()) {
-        if !people.iter().any(|p| p.id == by.id) {
-          people.push(by.clone());
-        }
-      }
-      let before = state.only.clone();
-      people.retain(|p| person.is_some_and(|id| before.contains(&p.id) != (p.id == id)));
-      state.only = people.iter().map(|p| p.id).collect();
-      if state.only == before {
+      let mut people = state.saved.queue.iter().filter_map(|e| e.by.as_ref());
+      let name = people.find(|by| by.id == person)?.name.clone();
+      let changed = if on {
+        state.off.remove(&person)
+      } else {
+        state.off.insert(person)
+      };
+      if !changed {
         return None;
       }
-      people
+      state.settle();
+      (name, !on && state.off.is_empty())
     };
     self.changed();
     self.preload();
-    Some(chosen)
+    Some(changed)
   }
 
   pub fn shuffles(&self, person: UserId) -> bool {
@@ -888,6 +884,7 @@ impl Room {
         };
         list.insert(i.min(list.len()), entry);
       }
+      state.settle();
       self.save(state);
     }
     self.changed();
@@ -1024,6 +1021,7 @@ impl Room {
         state.offset = position;
         state.paused = paused;
       }
+      state.settle();
       self.save(&state);
       state.current.is_some().then_some(state.generation)
     };
