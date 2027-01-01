@@ -450,7 +450,8 @@ let typing;
 function search(query, tab = view().request.tab ?? "songs") {
   clearTimeout(typing);
   const text = query.trim().replace(/^(?=([\w.]+\.)?youtu(be\.com|\.be)\/)/, "https://");
-  if (!text) return view().kind !== "now" && show(page("now"));
+  // Going back avoids a second copy of the same page, which would leave a back button that does nothing.
+  if (!text) return view().kind !== "now" && (pages[at - 1].kind === "now" ? history.back() : show(page("now")));
   const { kind, request, failed } = view();
   if (kind === "search" && request.query === text && request.tab === tab && !failed) return;
   // Typing on refines the same search, while the first letter leaves the page behind.
