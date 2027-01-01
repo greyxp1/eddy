@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rand::seq::SliceRandom;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,6 +62,9 @@ struct Entry {
   picked: bool,
   /// Who chose it.
   by: Option<Person>,
+  /// Put at the front by hand, where shuffling leaves it.
+  #[serde(default)]
+  first: bool,
 }
 
 impl Entry {
@@ -86,6 +90,9 @@ pub struct Notice {
 struct Saved {
   history: VecDeque<Entry>,
   queue: Vec<Entry>,
+  /// Who turned shuffle off.
+  #[serde(default)]
+  ordered: HashSet<UserId>,
 }
 
 /// What a player was last sent, as the songs ahead and the last one that ended.
@@ -253,6 +260,7 @@ impl State {
       song,
       picked,
       by,
+      first: false,
     }
   }
 
@@ -280,6 +288,35 @@ impl State {
       queue.insert(at, entry);
       at += 1;
       played = HashSet::from([owner]);
+    }
+  }
+
+  /// Whether someone's songs are shuffled, which only people who can be told apart can turn off.
+  fn shuffles(&self, owner: Option<UserId>) -> bool {
+    owner.is_some_and(|owner| !self.saved.ordered.contains(&owner))
+  }
+
+  /// The places of someone's songs that may change order among themselves.
+  fn places(&self, owner: Option<UserId>) -> Vec<usize> {
+    let queue = self.saved.queue.iter().enumerate();
+    let own = queue.filter(|(_, e)| e.owner() == owner && !e.first);
+    own.map(|(at, _)| at).collect()
+  }
+
+  /// Spreads someone's songs numbered `since` or later at random among their others, which keep
+  /// their order.
+  fn mix(&mut self, places: &[usize], since: u64) {
+    let songs = places.iter().map(|at| self.saved.queue[*at].clone());
+    let (mut new, old): (Vec<_>, Vec<_>) = songs.partition(|e| e.entry >= since);
+    let mut turns = [vec![true; new.len()], vec![false; old.len()]].concat();
+    let rng = &mut rand::rng();
+    new.shuffle(rng);
+    turns.shuffle(rng);
+    let (mut new, mut old) = (new.into_iter(), old.into_iter());
+    for (at, turn) in places.iter().zip(turns) {
+      if let Some(entry) = if turn { new.next() } else { old.next() } {
+        self.saved.queue[*at] = entry;
+      }
     }
   }
 
@@ -603,15 +640,27 @@ impl Room {
       if space == 0 {
         return Err(format!("The queue is full at {QUEUE} songs").into());
       }
-      let entries: Vec<_> = songs
+      let since = state.entries + 1;
+      let mut entries: Vec<_> = songs
         .into_iter()
         .take(space)
         .map(|s| state.entry(s, true, by.clone()))
         .collect();
       state.admit(by.as_ref());
       let ids: Vec<_> = entries.iter().map(|e| e.entry).collect();
+      let owner = by.as_ref().map(|person| person.id);
       if next {
+        entries.iter_mut().for_each(|e| e.first = true);
         state.saved.queue.splice(0..0, entries);
+      } else if state.shuffles(owner) {
+        entries.shuffle(&mut rand::rng());
+        state.deal(entries);
+        let mut places = state.places(owner);
+        // Something just chosen starts the music, not a song left waiting.
+        if state.current.is_none() {
+          places.retain(|at| *at > 0);
+        }
+        state.mix(&places, since);
       } else {
         state.deal(entries);
       }
@@ -694,7 +743,8 @@ impl Room {
       if state.position() < Duration::from_secs(4)
         && let Some(last) = state.saved.history.pop_back()
       {
-        if let Some(current) = state.current.take() {
+        if let Some(mut current) = state.current.take() {
+          current.first = true;
           state.saved.queue.insert(0, current);
         }
         state.chosen = Some(last.entry);
@@ -786,6 +836,39 @@ impl Room {
     Some(chosen)
   }
 
+  pub fn shuffles(&self, person: UserId) -> bool {
+    self.state().shuffles(Some(person))
+  }
+
+  /// Shuffles someone's songs from now on, or puts them back in the order they were added. Returns
+  /// whether that moved any.
+  pub fn shuffle(self: &Arc<Self>, person: UserId, on: bool) -> bool {
+    let places = {
+      let mut state = self.state();
+      if state.shuffles(Some(person)) == on {
+        return false;
+      }
+      let places = state.places(Some(person));
+      if on {
+        state.saved.ordered.remove(&person);
+        state.mix(&places, 0);
+      } else {
+        state.saved.ordered.insert(person);
+        let songs = places.iter().map(|at| state.saved.queue[*at].clone());
+        let mut songs: Vec<_> = songs.collect();
+        songs.sort_by_key(|e| e.entry);
+        for (at, entry) in places.iter().zip(songs) {
+          state.saved.queue[*at] = entry;
+        }
+      }
+      self.save(&state);
+      places
+    };
+    self.changed();
+    self.preload();
+    places.len() > 1
+  }
+
   /// Puts removed songs back where they were.
   pub fn restore(self: &Arc<Self>, entries: &[u64]) {
     {
@@ -828,11 +911,12 @@ impl Room {
         moved.picked = true;
         moved.by = by;
       }
-      let queue = &mut state.saved.queue;
+      let queue = &state.saved.queue;
       let at = before
         .and_then(|id| queue.iter().position(|e| e.entry == id))
         .unwrap_or(queue.len());
-      queue.insert(at, moved);
+      moved.first = !queue[..at].iter().any(|e| state.plays(e));
+      state.saved.queue.insert(at, moved);
       self.save(state);
     }
     self.changed();

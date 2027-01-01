@@ -187,7 +187,7 @@ async function add(songs, next = false) {
   }
   try {
     const { entries, started } = await call("add", { songs, next });
-    const name = entries.length > 1 ? `${entries.length} songs` : songs[0].title;
+    const name = entries.length > 1 ? `${entries.length} songs${state.shuffle ? ", shuffled" : ""}` : songs[0].title;
     if (started) return toast(`Playing ${name}`);
     toast(next ? `Playing next: ${name}` : `Added ${name}`, "Undo", () => act("remove", { entries }));
   } catch (error) {
@@ -249,14 +249,14 @@ function addOnce(song) {
 }
 
 /** Queues everything on a page, including songs that have not been loaded yet. */
-async function addAll(target, shuffle) {
+async function addAll(target) {
   target.adding = true;
   target.failed = false;
   render();
   while (target.next && target.songs.length < LIMIT && !target.failed) await (target.loading || load(target, target.next));
   const songs = target.songs.slice(0, LIMIT);
   if (target.failed) fail("Couldn't load the whole playlist, try again");
-  else await add(shuffle ? shuffled(songs) : songs);
+  else await add(songs);
   target.adding = false;
   if (target === view()) render();
 }
@@ -395,8 +395,7 @@ function render() {
   const about = [];
   if (heading) about.push(el("h1", {}, heading.title), el("small", {}, heading.subtitle));
   if (songs.length > 1 && kind !== "artist" && (heading || request.query?.startsWith("https://"))) {
-    const button = (name, title, shuffle) => pill(name, () => addAll(current, shuffle), { title, disabled: Boolean(current.adding) });
-    about.push(el("div", { className: "pills" }, button(current.adding ? "Adding songs" : "Add all", "Add every song to the queue"), button("Shuffle all", "Add every song in random order", true)));
+    about.push(el("div", { className: "pills" }, pill(current.adding ? "Adding songs" : "Add all", () => addAll(current), { title: "Add every song to the queue", disabled: Boolean(current.adding) })));
   }
   $("heading").className = heading?.kind === "artist" ? "round" : "";
   $("heading").replaceChildren(...(heading ? [art(heading, 320)] : []), ...(about.length ? [el("div", {}, ...about)] : []));
@@ -688,6 +687,8 @@ $("clear").onclick = () => {
   const names = [...owners().values()].filter(({ id }) => state.only.includes(id)).map(({ name }) => name);
   remove(state.queue.map((entry) => entry.entry), names.length ? `Cleared songs from ${new Intl.ListFormat("en-GB").format(names)}` : "Cleared the queue");
 };
+
+$("shuffle").onclick = () => act("shuffle", { on: !state.shuffle });
 
 const owners = () => new Map(queued.filter(({ by }) => by).map(({ by }) => [by.id, by]));
 
@@ -1242,6 +1243,8 @@ function connect() {
     document.querySelector("header").inert = false;
     if (state.error && state.error !== error) fail(state.error);
     renderPlayer();
+    $("shuffle").disabled = state.shuffle === null;
+    $("shuffle").setAttribute("aria-pressed", Boolean(state.shuffle));
     if (listed) {
       renderFilter();
       renderQueue();

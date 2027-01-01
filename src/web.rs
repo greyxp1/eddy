@@ -151,6 +151,9 @@ enum Request {
     /// Chosen or no longer chosen, or nobody to play everyone's songs.
     person: Option<UserId>,
   },
+  Shuffle {
+    on: bool,
+  },
   Restore {
     entries: Vec<u64>,
   },
@@ -296,6 +299,7 @@ async fn run(
         }
         // Tells the bot who this is when several players reconnect at once.
         state["known"] = json!(viewer.person.get().map(|(user, _)| user));
+        state["shuffle"] = json!(viewer.person.get().map(|(user, _)| room.shuffles(*user)));
         // Until the music starts, the call is the one the player was opened in.
         // It can also be opened from a text channel during a call.
         let caller = viewer.person.get().and_then(|(user, _)| app.voice_channel(guild, *user));
@@ -463,6 +467,17 @@ async fn handle(
         }
       };
       tell(done, vec![]).await;
+    }
+    Request::Shuffle { on } => {
+      let person = person().await.ok_or("Couldn't tell who you are")?;
+      if room.shuffle(person.id, on) {
+        let done = if on {
+          "shuffled their songs"
+        } else {
+          "put their songs back in order"
+        };
+        tell(done.into(), vec![]).await;
+      }
     }
     Request::Restore { entries } => room.restore(&entries),
     Request::Move { entry, before } => {
